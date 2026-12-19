@@ -149,6 +149,8 @@ Updates are manual: Check for Updates opens a release page; download and run
 the matching Setup package. Quit normally and resolve any unsaved-data or
 cleanup warning before upgrade/removal. Prior program snapshots are retained
 for recovery; profile-format compatibility still governs any downgrade.
+Select Create a desktop shortcut on Setup's Ready page if wanted. The choice
+is initially off and is remembered on upgrade; uninstall removes its owned link.
 The runtime requires no separately installed framework. See USER_GUIDE.md and
 licenses/Typing for instructions and required license/notice material.
 Windows 11 is the installer target. Clean-system, legacy OS and full hardware/

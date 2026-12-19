@@ -9,7 +9,8 @@ owned integration. It never removes existing user data or terminates another app
 #>
 [CmdletBinding()]
 param([Parameter(Mandatory)][string]$Report, [string]$UpgradeReport,
-    [switch]$Runtime, [switch]$SkipApplicationLaunch, [switch]$MaintenanceActions, [string]$OutputRoot)
+    [switch]$Runtime, [switch]$SkipApplicationLaunch, [switch]$MaintenanceActions,
+    [switch]$DesktopShortcutChecks, [string]$OutputRoot)
 $ErrorActionPreference='Stop'
 $projectRoot=Split-Path -Parent $PSScriptRoot
 function Read-Candidate([string]$Path) {
@@ -47,6 +48,8 @@ $registry=[Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHi
 $installKey='Software\Aldetl\TypingVE\Install'
 $runKey='Software\Microsoft\Windows\CurrentVersion\Run'
 $shortcut=Join-Path ([Environment]::GetFolderPath('Programs')) 'TypingVE.lnk'
+$desktop=Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'TypingVE.lnk'
+if($DesktopShortcutChecks -and (Test-Path -LiteralPath $desktop)){throw 'Existing desktop shortcut must be preserved; desktop checks require a free TypingVE.lnk name.'}
 $existing=$registry.OpenSubKey($installKey)
 if($existing){$existing.Dispose();throw 'An installed TypingVE product exists. This test will not touch it.'}
 $run=$registry.OpenSubKey($runKey)
@@ -68,6 +71,7 @@ $savedLocal=$env:LOCALAPPDATA
 $env:LOCALAPPDATA=$local
 $checks=[Collections.Generic.List[string]]::new()
 $owned=$false
+$foreignHash=$null
 $app=$null
 $result=[ordered]@{startedUtc=[DateTime]::UtcNow.ToString('o');candidate=$candidate.archiveSha256;upgrade=$upgrade.archiveSha256;
     checks=@();result='FAILED';cleanup='pending';ownerUse='pending';cleanMachines='not run';uiAccessibility='not run';
@@ -102,20 +106,32 @@ public static class TypingInstallerProbe {
 
 function Assert([bool]$Condition,[string]$Name){if(-not $Condition){throw "FAIL: $Name"};$checks.Add($Name)}
 function Active { $key=$registry.OpenSubKey($installKey);try{if($key){[string]$key.GetValue('Path')}}finally{if($key){$key.Dispose()}} }
-function Run-Setup($Artifact,[string]$Name,[string]$Action='auto') {
+function Run-Setup($Artifact,[string]$Name,[string]$Action='auto',[string]$Desktop='keep') {
     $arguments=@('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CURRENTUSER','/LANG=english',('/DIR="'+$base+'"'),('/LOG="'+(Join-Path $output "$Name.log")+'"'))
     $arguments += '/ACTION='+$Action
+    if($Desktop -ne 'keep'){$arguments += '/DESKTOPSHORTCUT='+$Desktop}
     $process=Start-Process -FilePath $Artifact.archive -ArgumentList $arguments -WindowStyle Hidden -PassThru -Wait
     if($process.ExitCode -ne 0){throw "Setup failed ($Name): $($process.ExitCode)"}
     $script:owned=$true
 }
-function Reject-Setup($Artifact,[string]$Name,[string]$Action='auto') {
+function Reject-Setup($Artifact,[string]$Name,[string]$Action='auto',[string]$Desktop='keep') {
     $before=Active
     $arguments=@('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CURRENTUSER','/LANG=english',('/DIR="'+$base+'"'),('/LOG="'+(Join-Path $output "$Name.log")+'"'))
     $arguments += '/ACTION='+$Action
+    if($Desktop -ne 'keep'){$arguments += '/DESKTOPSHORTCUT='+$Desktop}
     $process=Start-Process -FilePath $Artifact.archive -ArgumentList $arguments -WindowStyle Hidden -PassThru -Wait
     Assert ($process.ExitCode -ne 0) ("rejected "+$Name)
     Assert ((Active) -eq $before) ("active payload preserved after "+$Name)
+}
+function Verify-Desktop([bool]$Expected) {
+    $key=$registry.OpenSubKey($installKey)
+    try{Assert ($key.GetValue('DesktopShortcut') -eq $(if($Expected){'1'}else{'0'})) 'desktop choice recorded'}finally{$key.Dispose()}
+    Assert ((Test-Path -LiteralPath $desktop) -eq $Expected) 'desktop shortcut follows choice'
+    if($Expected){
+        $shell=New-Object -ComObject WScript.Shell
+        $link=$shell.CreateShortcut($desktop)
+        Assert ($link.TargetPath -eq (Join-Path $base 'TypingVE.exe') -and $link.Arguments -eq '' -and $link.WorkingDirectory -eq $base) 'desktop shortcut launches installed runtime'
+    }
 }
 function Verify-Installed($Artifact) {
     $path=Active
@@ -178,6 +194,36 @@ try {
     Assert (-not (Test-Path -LiteralPath $data)) 'Setup does not initialize user data or launch the application'
     Quit $active
     Assert (-not (Test-Path -LiteralPath $data)) 'maintenance helper does not initialize user data'
+    if($DesktopShortcutChecks){
+        Verify-Desktop $false
+        Reject-Setup $candidate 'invalid-desktop-choice' 'repair' 'invalid'
+        Run-Setup $candidate 'desktop-opt-in' 'repair' 'yes'
+        Verify-Desktop $true
+        Run-Setup $candidate 'desktop-choice-preserved' 'repair'
+        Verify-Desktop $true
+        Run-Setup $candidate 'desktop-opt-out' 'repair' 'no'
+        Verify-Desktop $false
+        $shell=New-Object -ComObject WScript.Shell
+        $foreign=$shell.CreateShortcut($desktop)
+        $foreign.TargetPath=Join-Path $env:WINDIR 'notepad.exe';$foreign.Save()
+        $foreignHash=(Get-FileHash -LiteralPath $desktop).Hash
+        Reject-Setup $candidate 'desktop-unrelated-collision' 'repair' 'yes'
+        Assert ((Get-FileHash -LiteralPath $desktop).Hash -eq $foreignHash) 'selected collision preserves unrelated desktop shortcut'
+        Run-Setup $candidate 'desktop-unrelated-opt-out' 'repair' 'no'
+        Assert ((Get-FileHash -LiteralPath $desktop).Hash -eq $foreignHash) 'unchecked option preserves unrelated desktop shortcut'
+        Remove-Item -LiteralPath $desktop
+        Run-Setup $candidate 'desktop-before-upgrade' 'repair' 'yes'
+        Verify-Desktop $true
+        $desktopLock=[IO.File]::Open($desktop,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::None)
+        try{
+            Reject-Setup $candidate 'desktop-in-use' 'repair'
+            $refused=Start-Process -FilePath (Join-Path $base 'unins000.exe') -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',('/LOG="'+(Join-Path $output 'desktop-locked-uninstall.log')+'"')) -WindowStyle Hidden -PassThru -Wait
+            Assert ($refused.ExitCode -ne 0) 'uninstall refuses locked desktop integration'
+            Assert (Test-Path -LiteralPath (Join-Path $base 'TypingVE.exe')) 'locked desktop refusal preserves runnable payload'
+        }finally{$desktopLock.Dispose()}
+        Verify-Desktop $true
+        $desktopHash=(Get-FileHash -LiteralPath $desktop).Hash
+    }
     if($MaintenanceActions){
         foreach($action in @('unknown','upgrade','switch')){Reject-Setup $candidate ('same-version-'+$action) $action}
         $key=$registry.OpenSubKey($installKey,$true)
@@ -229,6 +275,7 @@ try {
     try{$run.SetValue('TypingVEInstalled',('"'+(Join-Path $active 'TypingVE.exe')+'" --startup'),[Microsoft.Win32.RegistryValueKind]::String)}finally{$run.Dispose()}
     # Deny only SetValue on this test-owned product key. Reads and ACL restoration
     # remain available, so staging completes but activation fails deterministically.
+    if($DesktopShortcutChecks){$desktopHash=(Get-FileHash -LiteralPath $desktop).Hash}
     $aclKey=$registry.OpenSubKey($installKey,[Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,
         [Security.AccessControl.RegistryRights]::ReadPermissions -bor [Security.AccessControl.RegistryRights]::ChangePermissions)
     $originalAcl=[Microsoft.Win32.RegistryAclExtensions]::GetAccessControl($aclKey)
@@ -253,6 +300,10 @@ try {
     Assert ($shell.CreateShortcut($shortcut).TargetPath -eq (Join-Path $active 'TypingVE.exe')) 'failed activation restores previous shortcut'
     Assert ((Get-FileHash -LiteralPath (Join-Path $data 'configuration.ini')).Hash -eq $configHash) 'failed activation preserves user data'
     Verify-Installed $candidate | Out-Null
+    if($DesktopShortcutChecks){
+        Verify-Desktop $true
+        Assert ((Get-FileHash -LiteralPath $desktop).Hash -eq $desktopHash) 'failed activation restores desktop shortcut bytes'
+    }
     if($candidate.layout -eq 'flat-v2'){
         $snapshot=Get-ChildItem -LiteralPath (Join-Path $base '.setup/recovery') -Directory|
             Where-Object {Test-Path -LiteralPath (Join-Path $_.FullName 'TypingVE.exe')}|Sort-Object Name -Descending|Select-Object -First 1
@@ -261,6 +312,14 @@ try {
         $transaction=@('[Transaction]','State=prepared',('Base='+$base),('Recovery='+$snapshot.Name),
             'HadProduct=1','HadRun=1',('Path='+$base),('Version='+$candidate.applicationVersion),
             ('Architecture='+$candidate.architecture),('Run="'+(Join-Path $base 'TypingVE.exe')+'" --startup'))
+        if($DesktopShortcutChecks){
+            $transaction+=@('DesktopProtocol=1','HadDesktopChoice=1','DesktopChoice=1','HadDesktopLink=1','DesktopChanged=1')
+            Assert (Test-Path -LiteralPath (Join-Path $snapshot.FullName 'desktop.before.lnk')) 'desktop shortcut included in recovery snapshot'
+            $key=$registry.OpenSubKey($installKey,$true)
+            try{$key.SetValue('DesktopShortcut','0')}finally{$key.Dispose()}
+            $shell=New-Object -ComObject WScript.Shell
+            $changed=$shell.CreateShortcut($desktop);$changed.Description='injected interrupted shortcut';$changed.Save()
+        }
         [IO.File]::WriteAllLines($journal,$transaction,[Text.UnicodeEncoding]::new($false,$true))
         [IO.File]::WriteAllLines($incomingFile,@('..\outside.txt'),[Text.UTF8Encoding]::new($false))
         Reject-Setup $candidate 'invalid-recovery-path'
@@ -270,6 +329,7 @@ try {
         Assert ($helper.ExitCode -ne 0) 'pending transaction refuses runtime admission before capture'
         Run-Setup $candidate 'recover-interrupted'
         Verify-Installed $candidate | Out-Null
+        if($DesktopShortcutChecks){Verify-Desktop $true}
         Assert (-not(Test-Path -LiteralPath $journal)) 'repair restores and clears interrupted transaction'
         Assert ((Get-FileHash -LiteralPath (Join-Path $data 'configuration.ini')).Hash -eq $configHash) 'interrupted recovery preserves user data'
     }
@@ -282,6 +342,7 @@ try {
     Run-Setup $upgrade 'upgrade' $replacementAction
     if($app){Assert ($app.WaitForExit(3000)) 'upgrade requested normal application Quit'}
     $next=Verify-Installed $upgrade
+    if($DesktopShortcutChecks){Verify-Desktop $true}
     Assert ((Get-FileHash -LiteralPath (Join-Path $data 'configuration.ini')).Hash -eq $configHash) 'upgrade preserves edited configuration'
     Assert ((Get-FileHash -LiteralPath (Join-Path $data 'profiles/default.typing.ini')).Hash -eq $profileHash) 'upgrade preserves profile bytes'
     $run=$registry.OpenSubKey($runKey)
@@ -310,6 +371,7 @@ try {
     $owned=$false
     Assert (-not (Active)) 'uninstall removes owned registration'
     Assert (-not (Test-Path -LiteralPath $shortcut)) 'uninstall removes owned shortcut'
+    if($DesktopShortcutChecks){Assert (-not(Test-Path -LiteralPath $desktop)) 'uninstall removes owned desktop shortcut'}
     $run=$registry.OpenSubKey($runKey)
     try {
         Assert ($null -eq $run.GetValue('TypingVEInstalled',$null)) 'uninstall removes matching installed startup only'
@@ -319,6 +381,18 @@ try {
     Assert (Test-Path -LiteralPath (Join-Path $data 'backups/user.txt')) 'uninstall retains user backups'
     Assert (Test-Path -LiteralPath $unknownProgram) 'uninstall retains unknown program-folder files'
     if($unknownRecovery){Assert (Test-Path -LiteralPath $unknownRecovery) 'uninstall retains unknown recovery-folder files'}
+    if($DesktopShortcutChecks){
+        Run-Setup $upgrade 'desktop-removal-ownership-install' 'auto' 'yes'
+        Verify-Desktop $true
+        $shell=New-Object -ComObject WScript.Shell
+        $foreign=$shell.CreateShortcut($desktop);$foreign.TargetPath=Join-Path $env:WINDIR 'notepad.exe';$foreign.Save()
+        $foreignHash=(Get-FileHash -LiteralPath $desktop).Hash
+        Run-Setup $upgrade 'desktop-removal-preserves-unrelated' 'uninstall'
+        $owned=$false
+        Assert ((Get-FileHash -LiteralPath $desktop).Hash -eq $foreignHash) 'uninstall preserves replaced unrelated desktop shortcut'
+        Remove-Item -LiteralPath $desktop
+        Assert (-not(Active)) 'desktop ownership removal leaves no product registration'
+    }
     foreach($previous in $baselineProcesses){
         $process=Get-Process -Id $previous.Id -ErrorAction Stop
         Assert ($process.StartTime -eq $previous.StartTime) 'pre-existing portable process preserved'
@@ -327,6 +401,8 @@ try {
 } finally {
     try{if($owned){Uninstall;if(Active){throw 'Owned product registration remains after uninstall.'};$owned=$false};$result.cleanup='owned installation removed; isolated data retained as evidence'}
     catch{$result.cleanup="BLOCKED: $($_.Exception.Message)"}
+    if($DesktopShortcutChecks -and $foreignHash -and (Test-Path -LiteralPath $desktop) -and
+        (Get-FileHash -LiteralPath $desktop).Hash -eq $foreignHash){Remove-Item -LiteralPath $desktop}
     $env:LOCALAPPDATA=$savedLocal
     $registry.Dispose()
     $result.checks=$checks.ToArray()
