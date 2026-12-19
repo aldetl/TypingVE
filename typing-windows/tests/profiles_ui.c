@@ -309,8 +309,12 @@ int wmain(int argc,wchar_t **argv) {
         CHECK(wait_text(binding_page,long_name)&&block_fits(status_block));
         CHECK(SendMessageW(status_block,EM_GETLINECOUNT,0,0)>2);
         CHECK(GetWindowRect(status_block,&grown)&&GetWindowRect(GetDlgItem(binding_page,3007),&add)&&grown.bottom<=add.top);
-        CHECK(named_action(3013,L"First"));pump(100);
-        CHECK(GetWindowRect(status_block,&shrunk)&&shrunk.bottom-shrunk.top<grown.bottom-grown.top&&block_fits(status_block));
+        CHECK(named_action(3013,L"First"));
+        /* Status refresh posts layout after the profile borrow is released. */
+        {ULONGLONG until=GetTickCount64()+5000;
+            do {pump(10);CHECK(GetWindowRect(status_block,&shrunk));}
+            while((shrunk.bottom-shrunk.top>=grown.bottom-grown.top||!block_fits(status_block))&&GetTickCount64()<until);}
+        CHECK(shrunk.bottom-shrunk.top<grown.bottom-grown.top&&block_fits(status_block));
         CHECK(SetWindowPos(client,NULL,0,0,original.right-original.left,original.bottom-original.top,SWP_NOMOVE|SWP_NOZORDER));
     }
     {RECT original,wide,narrow,status_bounds,confirm_bounds;HWND status_block;
@@ -373,9 +377,10 @@ int wmain(int argc,wchar_t **argv) {
     file=wait_window(L"#32770");CHECK(file);CHECK(wait_text(file,L"already exists"));command(file,IDOK);CHECK(dismissed(file));file=NULL;
     dialog=wait_window(L"TypingProfileNameDialog");CHECK(dialog);command(dialog,3202);CHECK(dismissed(dialog));dialog=NULL;
     CHECK(wait_text(binding_page,L"Saved; active"));puts("PASS failed Save blocks dropdown switching and duplicate Rename preserves the profile");fflush(stdout);
-    dialog=add_dialog();CHECK(dialog);CHECK(chord_input(dialog));CHECK(wait_text(client,L"Disabled"));CHECK(chord_input(dialog));CHECK(wait_text(client,L"Enabled"));
+    dialog=add_dialog();CHECK(dialog);CHECK(chord_input(dialog));pump(100);CHECK(has_text(client,L"Enabled"));
     command(dialog,3100);CHECK(wait_text(dialog,L"Recording. Press"));CHECK(chord_input(dialog));CHECK(wait_text(first_edit(dialog),L"LControlKey+LShiftKey+F11"));
     CHECK(has_text(client,L"Enabled"));CHECK(has_text(first_edit(dialog),L"LControlKey+LShiftKey+F11"));command(dialog,3105);CHECK(dismissed(dialog));dialog=NULL;
+    CHECK(chord_input(client));CHECK(wait_text(client,L"Disabled"));CHECK(chord_input(client));CHECK(wait_text(client,L"Enabled"));
     dialog=add_dialog();CHECK(dialog);command(dialog,3100);CHECK(wait_text(dialog,L"Recording. Press"));CHECK(missed_release_recovery(dialog,L"Enabled"));command(dialog,3105);CHECK(dismissed(dialog));dialog=NULL;
     command(client,1002);CHECK(wait_text(client,L"Disabled"));dialog=add_dialog();CHECK(dialog);command(dialog,3100);CHECK(wait_text(dialog,L"Recording. Press"));CHECK(chord_input(dialog));CHECK(wait_text(first_edit(dialog),L"LControlKey+LShiftKey+F11"));CHECK(has_text(client,L"Disabled"));command(dialog,3105);CHECK(dismissed(dialog));dialog=NULL;
     dialog=add_dialog();CHECK(dialog);command(dialog,3100);CHECK(wait_text(dialog,L"Recording. Press"));CHECK(missed_release_recovery(dialog,L"Disabled"));command(dialog,3105);CHECK(dismissed(dialog));dialog=NULL;
