@@ -392,20 +392,25 @@ begin
 end;
 
 function DesktopTargets(Path: String): Boolean;
-var Shell, Link: Variant;
+var Shell, Link: Variant; Handle: THandle;
 begin
   Result := False;
   if (Path = '') or not FileExists(DesktopLink) then Exit;
   if (GetFileAttributesW(DesktopLink) and $400) <> 0 then Exit;
+  { Shell's shortcut loader can return an empty target for a locked file. }
+  Handle := CreateFileW(DesktopLink, $80000000, 1, 0, 3, $80, 0);
+  if Handle = THandle(-1) then RaiseException(CustomMessage('DesktopRead'));
   try
-    Shell := CreateOleObject('WScript.Shell');
-    Link := Shell.CreateShortcut(DesktopLink);
-    Result := (CompareText(Link.TargetPath, AddBackslash(Path) + 'TypingVE.exe') = 0)
-      and (Link.Arguments = '');
-  except
-    Log('Cannot read desktop shortcut ownership: ' + GetExceptionMessage);
-    RaiseException(CustomMessage('DesktopRead'));
-  end;
+    try
+      Shell := CreateOleObject('WScript.Shell');
+      Link := Shell.CreateShortcut(DesktopLink);
+      Result := (CompareText(Link.TargetPath, AddBackslash(Path) + 'TypingVE.exe') = 0)
+        and (Link.Arguments = '');
+    except
+      Log('Cannot read desktop shortcut ownership: ' + GetExceptionMessage);
+      RaiseException(CustomMessage('DesktopRead'));
+    end;
+  finally CloseHandle(Handle); end;
 end;
 
 function OwnsDesktop: Boolean;
