@@ -1015,12 +1015,23 @@ mod tests {
                     '\\' => '\\',
                     _ => panic!("unsupported Rust string escape: {next}"),
                 });
-            } else {
+            // Rust normalizes physical CRLF inside literals, while the escape
+            // branch above must retain an explicitly written \r character.
+            } else if c != '\r' || source.as_bytes().get(*offset) != Some(&b'\n') {
                 result.push(c);
             }
         }
         panic!("unterminated Rust string")
     }
+    #[test]
+    fn rust_source_strings_normalize_physical_newlines_but_keep_escapes() {
+        let lf = "\"First\nSecond\\r\\n\"";
+        for source in [lf.to_owned(), lf.replace('\n', "\r\n")] {
+            let mut offset = 0;
+            assert_eq!(rust_string(&source, &mut offset), "First\nSecond\r\n");
+        }
+    }
+
     #[test]
     fn shipped_profiles_cover_actual_message_ids_and_keep_english_sources_aligned() {
         let chinese = Profile::parse(
