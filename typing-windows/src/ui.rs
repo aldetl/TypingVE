@@ -17,6 +17,10 @@ pub use about::show as show_about;
 mod movement_picture;
 #[path = "profile_ui.rs"]
 mod profiles;
+#[path = "settings_ui.rs"]
+mod settings;
+#[path = "update_ui.rs"]
+mod updates;
 pub use profiles::{confirm_exit, profile_status, show_profile_recovery};
 
 fn help_view(parent: HWND) -> Result<HWND, Message> {
@@ -166,6 +170,7 @@ const CLEAR_EVENTS: usize = 2018;
 const START_WITH_WINDOWS: usize = 2019;
 const WM_LAYOUT_CONTENT: u32 = WM_APP + 84;
 const WM_STARTUP_RESULT: u32 = WM_APP + 87;
+const CHECK_UPDATES: usize = 2042;
 const BASE_SPACING: i32 = 10;
 
 thread_local! {
@@ -204,9 +209,11 @@ struct Desktop {
     first_show: bool,
     changing: bool,
     feedback: Feedback,
+    settings: settings::Settings,
     overlay: Overlay,
     icons: [HICON; 3],
-    icon: usize,
+    icon: Option<usize>,
+    taskbar_created: u32,
     events: Receiver<DiagnosticEvent>,
     displayed_events: std::collections::VecDeque<DiagnosticEvent>,
     key_list: HWND,
@@ -581,12 +588,20 @@ pub fn initialize(
         typing_host::help::introduction_message(),
         INTRODUCTION,
     )?;
+    let check_updates = child(
+        help_page,
+        "BUTTON",
+        msg!("updates.action", "Check for Updates…"),
+        WS_TABSTOP,
+        CHECK_UPDATES,
+    )?;
     pages[HELP_PAGE].controls.extend([
         introduction,
         movement_label,
         movement_picture,
         open_guide,
         about,
+        check_updates,
     ]);
     let keyboard_events = child(
         pages[EVENTS_PAGE].window,
@@ -659,15 +674,6 @@ pub fn initialize(
         WS_TABSTOP | BS_CHECKBOX as u32 | BS_MULTILINE as u32,
         START_WITH_WINDOWS,
     )?);
-    pages[SETTINGS_PAGE].controls.push(text_block(
-        settings_page,
-        if distribution::packaged() {
-            msg!("store.startup_explanation", "Start TypingVE in the system tray when you sign in. You can also manage this in Windows Settings > Apps > Startup.")
-        } else {
-            msg!("ui.start_typing_in_the_system_tray", "Start TypingVE in the system tray when you sign in.\r\nIf you move the TypingVE folder, enable this option again from its new location.")
-        },
-        0,
-    )?);
     pages[SETTINGS_PAGE]
         .controls
         .push(text_block(settings_page, "", 0)?);
@@ -676,6 +682,10 @@ pub fn initialize(
         .controls
         .extend([language_label, language_choice, language_error]);
 
+    let settings = settings::Settings::new(settings_page)?;
+    pages[SETTINGS_PAGE]
+        .controls
+        .extend(settings.controls.iter().copied());
     let saved_size = std::fs::read_to_string(&preference)
         .ok()
         .and_then(|s| WindowSize::parse(&s));
@@ -697,6 +707,7 @@ pub fn initialize(
         first_show: true,
         changing: false,
         feedback,
+        settings,
         overlay: Overlay {
             window: overlay,
             state: 0,
@@ -704,7 +715,8 @@ pub fn initialize(
             y: i32::MIN,
         },
         icons: [0; 3],
-        icon: usize::MAX,
+        icon: None,
+        taskbar_created: unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) },
         events,
         displayed_events: std::collections::VecDeque::new(),
         key_list,
@@ -717,6 +729,12 @@ pub fn initialize(
         session_notifications: false,
         desktop_notifications: 0,
     };
+    if desktop.taskbar_created == 0 {
+        return Err(last_error(&msg!(
+            "windows.operation.register_taskbar_notifications",
+            "register taskbar notifications"
+        )));
+    }
     // Notification-area icons use the small system metric, not LoadIconW's
     // large-icon metric. Prefer the matching embedded frame before scaling.
     for (index, id) in [101, 102, 103].into_iter().enumerate() {
@@ -770,16 +788,7 @@ pub fn initialize(
         desktop.pause_reasons |= 4;
         SHARED.get().unwrap().pause(true);
     }
-    let mut icon = desktop.tray_data();
-    icon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-    icon.uCallbackMessage = WM_TRAY;
-    icon.hIcon = desktop.icons[0];
-    if unsafe { Shell_NotifyIconW(NIM_ADD, &icon) } == 0 {
-        return Err(last_error(&msg!(
-            "windows.operation.create_tray_icon",
-            "create tray icon"
-        )));
-    }
+    desktop.add_tray()?;
     if unsafe { SetTimer(window, TIMER, 50, None) } == 0 {
         return Err(last_error(&msg!(
             "windows.operation.create_feedback_timer",
@@ -793,7 +802,7 @@ pub fn initialize(
 impl Desktop {
     fn refresh_languages(&mut self, rescan: bool) {
         let (labels, selected, notice) = language::choices(rescan);
-        let combo = self.pages[SETTINGS_PAGE].controls[4];
+        let combo = self.pages[SETTINGS_PAGE].controls[3];
         unsafe {
             SendMessageW(combo, CB_RESETCONTENT, 0, 0);
             for label in labels {
@@ -802,7 +811,7 @@ impl Desktop {
             SendMessageW(combo, CB_SETCURSEL, selected, 0);
         }
         language::set_caption(
-            self.pages[SETTINGS_PAGE].controls[5],
+            self.pages[SETTINGS_PAGE].controls[4],
             &notice.unwrap_or_default(),
         );
     }
@@ -917,7 +926,7 @@ impl Desktop {
     }
 
     fn startup_status(&self, text: &(impl MessageValue + ?Sized)) {
-        language::set_caption(self.pages[SETTINGS_PAGE].controls[2], &Message::value(text));
+        language::set_caption(self.pages[SETTINGS_PAGE].controls[1], &Message::value(text));
     }
 
     fn refresh_startup(&mut self) {
@@ -1094,6 +1103,45 @@ impl Desktop {
         buffer[..tip.len()].copy_from_slice(&tip);
         icon.szTip = buffer;
         icon
+    }
+    fn add_tray(&mut self) -> Result<(), Message> {
+        let state = SHARED
+            .get()
+            .unwrap()
+            .state
+            .lock()
+            .unwrap()
+            .host
+            .icon_state();
+        let mut icon = self.tray_data();
+        icon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        icon.uCallbackMessage = WM_TRAY;
+        icon.hIcon = self.icons[state];
+        if unsafe { Shell_NotifyIconW(NIM_ADD, &icon) } == 0 {
+            return Err(last_error(&msg!(
+                "windows.operation.create_tray_icon",
+                "create tray icon"
+            )));
+        }
+        self.icon = Some(state);
+        Ok(())
+    }
+    fn restore_tray(&mut self) {
+        if SHARED.get().unwrap().state.lock().unwrap().host.target == Lifecycle::Quit {
+            return;
+        }
+        // Explorer owns the registration, independently of our live window.
+        // Delete a surviving registration as well, for repeated notifications.
+        self.icon = None;
+        unsafe {
+            Shell_NotifyIconW(NIM_DELETE, &self.tray_data());
+        }
+        if let Err(error) = self.add_tray() {
+            logging::error(
+                "tray",
+                format_args!("restore after taskbar recreation: {error}"),
+            );
+        }
     }
     fn set_font(&mut self) {
         let height = ((11 * self.dpi * self.text_scale + 3600) / 7200) as i32;
@@ -1372,7 +1420,7 @@ impl Desktop {
                 .max()
                 .unwrap_or(1)
                 .min(width);
-            let button_height = 2 * control_height + gap;
+            let button_height = 3 * control_height + 2 * gap;
             let beside_picture = picture_width + gap + button_width <= width;
             let button_y = if beside_picture {
                 y
@@ -1394,6 +1442,13 @@ impl Desktop {
                 button_width,
                 control_height,
             ));
+            positions.push((
+                page.controls[5],
+                button_x,
+                button_y + 2 * (control_height + gap),
+                button_width,
+                control_height,
+            ));
             y = (y + picture_height).max(button_y + button_height) + gap;
             let height = text_block_height(introduction, width);
             positions.push((introduction, gap, y, width, height));
@@ -1401,8 +1456,8 @@ impl Desktop {
         } else if index == BINDINGS_PAGE {
             (positions, y) = profiles::layout(page, width, unit, gap);
         } else if index == SETTINGS_PAGE {
-            let label = page.controls[3];
-            let combo = page.controls[4];
+            let label = page.controls[2];
+            let combo = page.controls[3];
             let label_width = profiles::control_width(label, 0, unit).min(width);
             let mut combo_width = unit * 10;
             let count = unsafe { SendMessageW(combo, CB_GETCOUNT, 0, 0) };
@@ -1440,7 +1495,7 @@ impl Desktop {
             };
             positions.push((combo, combo_x, y, combo_width, control_height * 8));
             y += control_height + gap;
-            let error = page.controls[5];
+            let error = page.controls[4];
             let error_height = text_block_height(error, width);
             unsafe {
                 ShowWindow(
@@ -1456,7 +1511,7 @@ impl Desktop {
             if error_height > 0 {
                 y += error_height + gap;
             }
-            for (index, &window) in page.controls[..3].iter().enumerate() {
+            for (index, &window) in page.controls[..2].iter().enumerate() {
                 if index != 0 {
                     let height = text_block_height(window, width);
                     unsafe {
@@ -1496,6 +1551,7 @@ impl Desktop {
                 positions.push((window, gap, y, width, height));
                 y += height + gap;
             }
+            y = self.settings.layout(&mut positions, width, unit, gap, y);
         } else {
             let mut row_x = gap;
             for &window in &[self.keyboard_events, page.controls[2]] {
@@ -1551,6 +1607,16 @@ impl Desktop {
         unsafe {
             SetScrollInfo(page.window, SB_VERT, &info, 1);
         }
+        // Showing or hiding the native scrollbar changes the formatting width.
+        // Reflow once that client width has settled before applying positions.
+        let mut available: RECT = unsafe { std::mem::zeroed() };
+        unsafe {
+            GetClientRect(page.window, &mut available);
+        }
+        if available.right != rect.right {
+            self.layout_page(index);
+            return;
+        }
         for (window, x, y, w, h) in positions {
             unsafe {
                 MoveWindow(window, x, y - page.scroll, w, h, 1);
@@ -1595,6 +1661,8 @@ impl Desktop {
         }
     }
     fn tick(&mut self) {
+        self.settings
+            .tick(self.window, self.selected == SETTINGS_PAGE);
         let shared = SHARED.get().unwrap();
         let (icon, feedback) = {
             let state = shared.state.lock().unwrap();
@@ -1607,7 +1675,7 @@ impl Desktop {
                 ),
             )
         };
-        if icon != self.icon {
+        if self.icon.is_some_and(|current| icon != current) {
             let mut data = self.tray_data();
             data.uFlags = NIF_ICON;
             data.hIcon = self.icons[icon];
@@ -1622,8 +1690,10 @@ impl Desktop {
                         ))
                     ),
                 );
+                self.icon = None;
+            } else {
+                self.icon = Some(icon);
             }
-            self.icon = icon;
         }
         self.update_overlay(feedback);
         let active =
@@ -1847,10 +1917,23 @@ pub fn shutdown() {
 }
 
 pub fn message(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
+    if message == WM_APP + 42 {
+        if let Err(error) = updates::show(window) {
+            unsafe {
+                MessageBoxW(
+                    window,
+                    wide(&error).as_ptr(),
+                    wide(&msg!("updates.title", "Check for Updates")).as_ptr(),
+                    MB_OK | MB_ICONERROR,
+                );
+            }
+        }
+        return Some(0);
+    }
     if message == WM_APP + 85 {
         let selected = UI.with(|cell| {
             cell.borrow().as_ref().map(|ui| unsafe {
-                SendMessageW(ui.pages[SETTINGS_PAGE].controls[4], CB_GETCURSEL, 0, 0)
+                SendMessageW(ui.pages[SETTINGS_PAGE].controls[3], CB_GETCURSEL, 0, 0)
             })
         });
         if let Some(selected) = selected.filter(|i| *i >= 0) {
@@ -1890,6 +1973,10 @@ pub fn message(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<LRESU
         };
         let ui = holder.as_mut()?;
         match message {
+            value if value == ui.taskbar_created => {
+                ui.restore_tray();
+                Some(0)
+            }
             WM_STARTUP_RESULT => {
                 ui.complete_store_startup();
                 Some(0)
@@ -1948,6 +2035,12 @@ pub fn message(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<LRESU
                 }
                 Some(0)
             }
+            WM_COMMAND if w & 0xffff == CHECK_UPDATES => {
+                unsafe {
+                    PostMessageW(window, WM_APP + 42, 0, 0);
+                }
+                Some(0)
+            }
             WM_COMMAND if w & 0xffff == CLEAR_EVENTS => {
                 ui.displayed_events.clear();
                 while ui.events.try_recv().is_ok() {}
@@ -1970,6 +2063,23 @@ pub fn message(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<LRESU
                 ui.change_startup();
                 Some(0)
             }
+            WM_COMMAND if ui.settings.action(w & 0xffff, w >> 16, ui.window) => {
+                if let Ok(feedback) = Feedback::from_config(
+                    &SHARED
+                        .get()
+                        .unwrap()
+                        .state
+                        .lock()
+                        .unwrap()
+                        .profiles
+                        .application
+                        .settings,
+                ) {
+                    ui.feedback = feedback;
+                }
+                ui.layout_page(SETTINGS_PAGE);
+                Some(0)
+            }
             WM_COMMAND if [SHIFT_DOWN, SHIFT_UP, LEFT_DOWN].contains(&(w & 0xffff)) => {
                 let action = match w & 0xffff {
                     SHIFT_DOWN => DiagnosticOutput::Down(Key::RIGHT_SHIFT),
@@ -1984,6 +2094,12 @@ pub fn message(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<LRESU
             }
             WM_NOTIFY if l != 0 => {
                 let header = unsafe { &*(l as *const NMHDR) };
+                if header.idFrom == settings::SPIN && header.code == UDN_DELTAPOS {
+                    let spin = unsafe { &*(l as *const NMUPDOWN) };
+                    ui.settings.step(spin.iDelta);
+                    ui.layout_page(SETTINGS_PAGE);
+                    return Some(1);
+                }
                 if header.idFrom == TAB && header.code == TCN_SELCHANGE {
                     ui.selected = unsafe { SendMessageW(ui.tabs, TCM_GETCURSEL, 0, 0) } as usize;
                     if ui.selected == SETTINGS_PAGE {
@@ -2136,6 +2252,14 @@ pub fn message(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<LRESU
 }
 
 unsafe extern "system" fn page_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if message == WM_CTLCOLORSTATIC || message == WM_CTLCOLORBTN {
+        // Labels, read-only text and checkbox captions share the page surface.
+        unsafe {
+            SetBkMode(w as HDC, TRANSPARENT as i32);
+            SetBkColor(w as HDC, GetSysColor(COLOR_WINDOW));
+            return GetSysColorBrush(COLOR_WINDOW);
+        }
+    }
     if message == WM_NOTIFY {
         // Notification data belongs to the sender and is valid only during this call.
         return unsafe { SendMessageW(GetParent(window), message, w, l) };
@@ -2169,6 +2293,8 @@ unsafe extern "system" fn page_proc(window: HWND, message: u32, w: WPARAM, l: LP
                         2 => page.scroll - info.nPage as i32,
                         3 => page.scroll + info.nPage as i32,
                         4 | 5 => info.nTrackPos,
+                        6 => 0,
+                        7 => info.nMax,
                         _ => page.scroll,
                     }
                 };
@@ -2204,6 +2330,20 @@ pub fn preference_path() -> PathBuf {
         .join("Typing/window-size.txt")
 }
 pub fn translate_dialog(message: &MSG) -> bool {
+    let handled = UI.with(|cell| {
+        if let Some(ui) = cell.borrow_mut().as_mut() {
+            let handled = ui.settings.translate(message, ui.window);
+            if handled {
+                ui.layout_page(SETTINGS_PAGE);
+            }
+            handled
+        } else {
+            false
+        }
+    });
+    if handled {
+        return true;
+    }
     let window = UI
         .with(|cell| {
             cell.try_borrow()

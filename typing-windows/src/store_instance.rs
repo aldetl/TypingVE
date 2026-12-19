@@ -98,6 +98,103 @@ fn show_message() -> u32 {
         .get_or_init(|| unsafe { RegisterWindowMessageW(wide("Typing.Store.Show.v1").as_ptr()) })
 }
 
+fn install_quit_message() -> u32 {
+    unsafe { RegisterWindowMessageW(wide("Typing.Installed.Quit.v1").as_ptr()) }
+}
+
+/// Setup already holds the per-data-root gate. Never own capture or force exit.
+pub fn shutdown_installed() -> Result<(), Message> {
+    let (user, _) = identity()?;
+    let key = format!("Typing.Store.{user}.{}", distribution::INSTALLED_ID);
+    let failed = || {
+        msg!(
+            "install.shutdown_failed",
+            "The installed TypingVE process did not exit successfully. Complete any pending Save/Quit warning, then retry Setup."
+        )
+    };
+    unsafe {
+        let mutex = OpenMutexW(
+            SYNCHRONIZATION_SYNCHRONIZE | MUTEX_MODIFY_STATE,
+            0,
+            wide(&format!(r"Global\{key}")).as_ptr(),
+        );
+        if mutex == 0 {
+            return if GetLastError() == ERROR_FILE_NOT_FOUND {
+                Ok(())
+            } else {
+                Err(os_error())
+            };
+        }
+        let mutex = Handle(mutex);
+        match WaitForSingleObject(mutex.0, 0) {
+            WAIT_OBJECT_0 | WAIT_ABANDONED => {
+                ReleaseMutex(mutex.0);
+                return Ok(());
+            }
+            WAIT_TIMEOUT => {}
+            _ => return Err(os_error()),
+        }
+        let ready = OpenEventW(
+            SYNCHRONIZATION_SYNCHRONIZE,
+            0,
+            wide(&format!(r"Global\{key}.Ready")).as_ptr(),
+        );
+        if ready == 0 {
+            return Err(os_error());
+        }
+        let ready = Handle(ready);
+        let handles = [mutex.0, ready.0];
+        let result = WaitForMultipleObjects(2, handles.as_ptr(), 0, 30_000);
+        if result == WAIT_OBJECT_0 || result == WAIT_ABANDONED_0 {
+            ReleaseMutex(mutex.0);
+            return Ok(());
+        }
+        if result != WAIT_OBJECT_0 + 1 {
+            return Err(failed());
+        }
+        let window = FindWindowExW(HWND_MESSAGE, 0, wide(&key).as_ptr(), std::ptr::null());
+        if window == 0 {
+            return Err(failed());
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(window, &mut pid);
+        let process = OpenProcess(
+            SYNCHRONIZATION_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            pid,
+        );
+        if process == 0 {
+            return Err(os_error());
+        }
+        let process = Handle(process);
+        AllowSetForegroundWindow(pid);
+        let mut reply = 0;
+        let message = install_quit_message();
+        if message == 0
+            || SendMessageTimeoutW(
+                window,
+                message,
+                0,
+                0,
+                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                WAIT_MS,
+                &mut reply,
+            ) == 0
+            || reply != ACKNOWLEDGED
+        {
+            return Err(failed());
+        }
+        if WaitForSingleObject(process.0, 30_000) != WAIT_OBJECT_0 {
+            return Err(failed());
+        }
+        let mut code = 1;
+        if GetExitCodeProcess(process.0, &mut code) == 0 || code != 0 {
+            return Err(failed());
+        }
+        Ok(())
+    }
+}
+
 pub struct Instance {
     mutex: Handle,
     ready: Handle,
@@ -217,6 +314,11 @@ impl Instance {
             if self.window == 0 {
                 return Err(os_error());
             }
+            if distribution::installed()
+                && SetPropW(self.window, wide("Typing.Installed").as_ptr(), 1) == 0
+            {
+                return Err(os_error());
+            }
             if SetEvent(self.ready.0) == 0 {
                 return Err(os_error());
             }
@@ -254,6 +356,17 @@ unsafe extern "system" fn activation_window(
         if message == show_message() && w == 0 && l == 0 {
             let main = GetWindowLongPtrW(window, GWLP_USERDATA) as HWND;
             if main != 0 && PostMessageW(main, WM_STORE_SHOW, 0, 0) != 0 {
+                return ACKNOWLEDGED as isize;
+            }
+            return 0;
+        }
+        if message == install_quit_message()
+            && w == 0
+            && l == 0
+            && GetPropW(window, wide("Typing.Installed").as_ptr()) != 0
+        {
+            let main = GetWindowLongPtrW(window, GWLP_USERDATA) as HWND;
+            if main != 0 && PostMessageW(main, WM_COMMAND, QUIT, 0) != 0 {
                 return ACKNOWLEDGED as isize;
             }
             return 0;

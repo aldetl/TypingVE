@@ -33,7 +33,9 @@ mod config;
 mod engine;
 mod keys;
 mod message;
+mod navigation;
 pub use message::{JoinMessages, Message, MessageValue};
+pub use navigation::{Navigation, NavigationAction};
 
 pub use config::{Binding, BindingGroup, Command, Config, ConfigError, validate_binding};
 pub use engine::{

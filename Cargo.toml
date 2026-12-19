@@ -1,5 +1,5 @@
 [workspace]
-members = ["typing-core", "typing-host", "typing-windows"]
+members = ["typing-core", "typing-host", "typing-windows", "typing-macos"]
 resolver = "3"
 
 [profile.release]

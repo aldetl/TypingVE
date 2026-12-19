@@ -1,0 +1,50 @@
+[package]
+name = "typing-macos"
+version = "1.6.0"
+edition = "2024"
+publish = false
+license-file = "../LICENSE"
+description = "Native TypingVE macOS host"
+
+[[test]]
+name = "native_shell"
+path = "tests/native_shell.rs"
+harness = false
+
+[[test]]
+name = "native_input"
+path = "tests/native_input.rs"
+harness = false
+
+[[test]]
+name = "native_help"
+path = "tests/native_help.rs"
+harness = false
+
+[[test]]
+name = "native_startup"
+path = "tests/native_startup.rs"
+harness = false
+
+[[test]]
+name = "native_updates"
+path = "tests/native_updates.rs"
+harness = false
+
+[dependencies]
+typing-core = { path = "../typing-core" }
+typing-host = { path = "../typing-host" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6.2"
+objc2 = "0.6.3"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std", "NSPanel", "NSApplication", "NSResponder", "NSWindow", "NSView", "NSMenu",
+    "NSMenuItem", "NSText", "NSTextView", "NSTextContainer", "NSScrollView",
+    "NSClipView", "NSFont", "NSColor", "NSEvent", "NSGraphics",
+    "NSWorkspace", "NSRunningApplication", "NSLayoutManager", "NSAlert", "NSButton", "NSControl", "NSCell", "objc2-core-foundation",
+] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "std", "NSArray", "NSData", "NSString", "NSGeometry", "NSObject", "NSNotification",
+    "NSFileManager", "NSURL", "NSPathUtilities", "NSTimer", "NSDate", "NSRunLoop", "NSObjCRuntime", "NSProcessInfo",
+] }

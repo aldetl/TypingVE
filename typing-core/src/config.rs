@@ -23,6 +23,7 @@ pub enum Command {
     ModeKey,
     Keys(Chord),
     Movement(Chord),
+    Navigate(crate::NavigationAction),
     Step(u32),
     Exit,
     Undo,
@@ -267,7 +268,7 @@ pub fn validate_binding(input: &str, action: &str) -> Result<(Chord, Command), M
             ));
         }
         for part in &parts[..parts.len().saturating_sub(1)] {
-            if ["Control", "Alt", "Shift"].contains(part) {
+            if ["Control", "Alt", "Shift", "Option", "Command"].contains(part) {
                 continue;
             }
             let key: Key = part
@@ -281,6 +282,8 @@ pub fn validate_binding(input: &str, action: &str) -> Result<(Chord, Command), M
                 Key::RIGHT_CONTROL,
                 Key::LEFT_SHIFT,
                 Key::RIGHT_SHIFT,
+                Key::LEFT_COMMAND,
+                Key::RIGHT_COMMAND,
             ]
             .contains(&key)
             {
@@ -309,6 +312,11 @@ impl Command {
         match self {
             Self::ModeKey => "mode".into(),
             Self::Keys(chord) | Self::Movement(chord) => chord.to_string(),
+            Self::Navigate(action) => format!(
+                "{}{}",
+                if action.select { "select_" } else { "move_" },
+                action.movement.token()
+            ),
             Self::Step(count) => format!("step{count}"),
             Self::Exit => "exit".into(),
             Self::Undo => "undo".into(),
@@ -327,6 +335,12 @@ impl Command {
             Self::Undo => msg!("command.inverse_movement", "Inverse movement"),
             Self::ToggleSelection => msg!("command.toggle_selection", "Toggle selection"),
             Self::Exit => msg!("command.exit_command_mode", "Exit command mode"),
+            Self::Navigate(action) => format!(
+                "{} {}",
+                if action.select { "Select" } else { "Move" },
+                action.movement.token()
+            )
+            .into(),
             Self::Movement(chord) => msg!("config.move", "Move: {chord}", chord = chord),
             Self::Keys(chord) => msg!("config.output", "Output: {chord}", chord = chord),
             Self::Step(count) => msg!("config.step_count", "Step count: {count}", count = count),
@@ -369,6 +383,8 @@ fn parse_binding(entry: &Entry) -> Result<(Chord, Command), Message> {
             ));
         }
         Command::ModeKey
+    } else if let Some((movement, select)) = crate::Navigation::parse(&entry.value) {
+        Command::Navigate(crate::NavigationAction { movement, select })
     } else if let Some(chord) = movement_name(&entry.value) {
         Command::Movement(chord)
     } else if let Some(command) = named_command(&entry.value) {

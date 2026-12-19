@@ -7,6 +7,7 @@ use typing_core::{Message, msg};
 pub mod help;
 pub mod languages;
 pub mod profiles;
+pub mod updates;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Lifecycle {

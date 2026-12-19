@@ -40,10 +40,10 @@ try {
     $dumpbin = Join-Path $toolset.FullName 'bin/Hostx64/x64/dumpbin.exe'
     # Every accepted import is supplied by Windows. Unknown imports stop packaging.
     $systemDlls = @('kernel32.dll', 'ntdll.dll', 'user32.dll', 'gdi32.dll', 'advapi32.dll',
-        'shell32.dll', 'comctl32.dll', 'ole32.dll', 'oleaut32.dll', 'bcrypt.dll',
+        'shell32.dll', 'comctl32.dll', 'ole32.dll', 'oleaut32.dll', 'bcrypt.dll', 'bcryptprimitives.dll',
         'ws2_32.dll', 'userenv.dll', 'wtsapi32.dll', 'uxtheme.dll', 'dwmapi.dll', 'imm32.dll',
         'msimg32.dll', 'comdlg32.dll', 'version.dll', 'propsys.dll', 'setupapi.dll', 'cfgmgr32.dll',
-        'dwrite.dll', 'shlwapi.dll', 'secur32.dll', 'crypt32.dll', 'normaliz.dll', 'gdiplus.dll')
+        'dwrite.dll', 'shlwapi.dll', 'secur32.dll', 'crypt32.dll', 'normaliz.dll', 'gdiplus.dll', 'winhttp.dll')
     $dependencies = @{}
     foreach ($binary in @($application, $inputSim)) {
         $headers = & $dumpbin /headers $binary
@@ -66,6 +66,7 @@ try {
         if ($legacy -and ($imports -match '\b(GetDpiForWindow|AdjustWindowRectExForDpi|SetProcessDpiAwarenessContext|RegisterSuspendResumeNotification|UnregisterSuspendResumeNotification|WaitOnAddress|WakeByAddressSingle|WakeByAddressAll|GetSystemTimePreciseAsFileTime|GetTempPath2W|SetThreadDescription|GetCurrentPackageFamilyName|RoInitialize|RoUninitialize|WindowsCreateString|WindowsDeleteString|WindowsGetStringRawBuffer)\s*$')) {
             throw "Post-Windows-7 API is statically imported: $binary"
         }
+        if ($legacy -and 'bcryptprimitives.dll' -in $names) { throw "Post-Windows-7 system dependency: $binary" }
         $dependencies[(Split-Path -Leaf $binary)] = $names
     }
     $exports = & $dumpbin /exports $inputSim
@@ -112,7 +113,7 @@ function Copy-TypingWindowsLicenses {
     # Use Cargo's resolved source paths rather than assuming a registry cache layout.
     $allMetadata = cargo metadata --format-version 1 --locked --offline --filter-platform $triple | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve dependency notices' }
-    foreach ($dependency in $allMetadata.packages | Where-Object { $_.name -like 'windows*' }) {
+    foreach ($dependency in $allMetadata.packages | Where-Object { $_.source -like 'registry+*' }) {
         $source = Split-Path -Parent $dependency.manifest_path
         foreach ($license in Get-ChildItem -LiteralPath $source -File | Where-Object Name -Match '^license') {
             Copy-Item -LiteralPath $license.FullName -Destination (Join-Path $licenses "$($dependency.name)-$($dependency.version)-$($license.Name).txt")
@@ -130,6 +131,9 @@ See Rust-standard-library.html for copyright and license notices.
 windows / windows-core (x64), windows-sys / windows-targets / Windows import libraries:
 https://github.com/microsoft/windows-rs
 See the component license files in this folder (MIT OR Apache-2.0).
+
+JSON parsing/serialization and its registry dependencies:
+See the resolved component license files in this folder; versions come from Cargo.lock.
 
 InputSim $inputSimVersion is built from the selected InputSim source through its
 public C interface. https://github.com/aldetl/InputSim

@@ -1,0 +1,295 @@
+{
+  "main": "main.ico: original approved square-eye main logo, unchanged",
+  "disabled": "icon1.ico: narrow eyes with approved slate gray outer contour",
+  "enabled": "icon2.ico: square eyes with approved slate gray outer contour",
+  "command": "icon3.ico: actual enabled mole lowered one eighth, original bottom outline and slate gray contour preserved",
+  "sizes": [
+    16,
+    20,
+    24,
+    28,
+    32,
+    40,
+    48,
+    56,
+    64,
+    128,
+    256
+  ],
+  "sources": [
+    {
+      "role": "disabled",
+      "file": "mole-tray-disabled-source.png",
+      "crop": [
+        102,
+        47,
+        684,
+        806
+      ],
+      "edgeColor": "#2E2E32",
+      "baseEdgeColor": "#2E2E32"
+    },
+    {
+      "role": "enabled",
+      "file": "mole-tray-enabled-source.png",
+      "crop": [
+        916,
+        104,
+        821,
+        749
+      ],
+      "edgeColor": "#2C2C31",
+      "baseEdgeColor": "#2C2C31"
+    }
+  ],
+  "sourcePair": "output/imagegen/whac-a-mole-preview/tray-fill-v1/refined-tray-source-pair.png",
+  "sourceMethod": "Built-in image_gen edit of the approved pair",
+  "resampling": "Existing native-size exports retained; only the outer one-pixel alpha contour recolored to #8A8F98",
+  "addedPadding": 0,
+  "exports": [
+    {
+      "role": "disabled",
+      "size": 16,
+      "file": "tray-disabled-16.png",
+      "matchesSelectedPreview": true
+    },
+    {
+      "role": "disabled",
+      "size": 20,
+      "file": "tray-disabled-20.png",
+      "matchesSelectedPreview": true
+    },
+    {
+      "role": "disabled",
+      "size": 24,
+      "file": "tray-disabled-24.png",
+      "matchesSelectedPreview": true
+    },
+    {
+      "role": "disabled",
+      "size": 28,
+      "file": "tray-disabled-28.png",
+      "matchesSelectedPreview": true
+    },
+    {
+      "role": "disabled",
+      "size": 32,
+      "file": "tray-disabled-32.png",
+      "matchesSelectedPreview": true
+    },
+    {
+      "role": "disabled",
+      "size": 40,
+      "file": "tray-disabled-40.png",
+      "matchesSelectedPreview": true
+    },
+    {
+      "role": "disabled",
+      "size": 48,
+      "file": "tray-disabled-48.png",
+      "matchesSelectedPreview": true
+    },
+    {
+      "role": "disabled",
+      "size": 56,
+      "file": "tray-disabled-56.png",
+      "matchesSelectedPreview": false
+    },
+    {
+      "role": "disabled",
+      "size": 64,
+      "file": "tray-disabled-64.png",
+      "matchesSelectedPreview": false
+    },
+    {
+      "role": "disabled",
+      "size": 128,
+      "file": "tray-disabled-128.png",
+      "matchesSelectedPreview": false
+    },
+    {
+      "role": "disabled",
+      "size": 256,
+      "file": "tray-disabled-256.png",
+      "matchesSelectedPreview": false
+    },
+    {
+      "role": "enabled",
+      "size": 16,
+      "file": "tray-enabled-16.png",
+      "matchesSelectedPreview": true
+    },
+    {
+      "role": "enabled",
+      "size": 20,
+      "file": "tray-enabled-20.png",
+      "matchesSelectedPreview": true
+    },
+    {
+      "role": "enabled",
+      "size": 24,
+      "file": "tray-enabled-24.png",
+      "matchesSelectedPreview": true
+    },
+    {
+      "role": "enabled",
+      "size": 28,
+      "file": "tray-enabled-28.png",
+      "matchesSelectedPreview": true
+    },
+    {
+      "role": "enabled",
+      "size": 32,
+      "file": "tray-enabled-32.png",
+      "matchesSelectedPreview": true
+    },
+    {
+      "role": "enabled",
+      "size": 40,
+      "file": "tray-enabled-40.png",
+      "matchesSelectedPreview": true
+    },
+    {
+      "role": "enabled",
+      "size": 48,
+      "file": "tray-enabled-48.png",
+      "matchesSelectedPreview": true
+    },
+    {
+      "role": "enabled",
+      "size": 56,
+      "file": "tray-enabled-56.png",
+      "matchesSelectedPreview": false
+    },
+    {
+      "role": "enabled",
+      "size": 64,
+      "file": "tray-enabled-64.png",
+      "matchesSelectedPreview": false
+    },
+    {
+      "role": "enabled",
+      "size": 128,
+      "file": "tray-enabled-128.png",
+      "matchesSelectedPreview": false
+    },
+    {
+      "role": "enabled",
+      "size": 256,
+      "file": "tray-enabled-256.png",
+      "matchesSelectedPreview": false
+    }
+  ],
+  "outerContourColor": "#8A8F98",
+  "exportDirectory": "output/imagegen/whac-a-mole-preview/tray-slate-v1",
+  "approvedPreview": "output/imagegen/whac-a-mole-preview/tray-edge-preview-v1/tray-edge-comparison.png (Slate gray)",
+  "commandDerivation": {
+    "source": "icon2.ico",
+    "sourceSha256": "92E68A7C5E575F65A5C9ACB3B267DD081FD2E7B1AF6FE8B16BF9DEB925E08F18",
+    "method": "Exact native pixel translation; retain original bottom contour and side projections; no redraw or resampling",
+    "tool": "tools/export_command_icon.ps1",
+    "exportDirectory": "output/imagegen/command-mode-mole-actual-pixels-v2",
+    "approvedPreview": "output/imagegen/command-mode-mole-actual-pixels-v2/original-bottom-edge-preview.png",
+    "frames": [
+      {
+        "size": 16,
+        "shiftDownPixels": 2,
+        "bottomStart": 12,
+        "baseline": 14,
+        "boundaryPixels": 44,
+        "edgeColor": "#8A8F98",
+        "approvedPreviewMatch": true
+      },
+      {
+        "size": 20,
+        "shiftDownPixels": 3,
+        "bottomStart": 15,
+        "baseline": 18,
+        "boundaryPixels": 56,
+        "edgeColor": "#8A8F98",
+        "approvedPreviewMatch": true
+      },
+      {
+        "size": 24,
+        "shiftDownPixels": 3,
+        "bottomStart": 19,
+        "baseline": 22,
+        "boundaryPixels": 72,
+        "edgeColor": "#8A8F98",
+        "approvedPreviewMatch": true
+      },
+      {
+        "size": 28,
+        "shiftDownPixels": 4,
+        "bottomStart": 22,
+        "baseline": 26,
+        "boundaryPixels": 86,
+        "edgeColor": "#8A8F98",
+        "approvedPreviewMatch": true
+      },
+      {
+        "size": 32,
+        "shiftDownPixels": 4,
+        "bottomStart": 25,
+        "baseline": 29,
+        "boundaryPixels": 100,
+        "edgeColor": "#8A8F98",
+        "approvedPreviewMatch": true
+      },
+      {
+        "size": 40,
+        "shiftDownPixels": 5,
+        "bottomStart": 32,
+        "baseline": 37,
+        "boundaryPixels": 128,
+        "edgeColor": "#8A8F98",
+        "approvedPreviewMatch": null
+      },
+      {
+        "size": 48,
+        "shiftDownPixels": 6,
+        "bottomStart": 39,
+        "baseline": 45,
+        "boundaryPixels": 158,
+        "edgeColor": "#8A8F98",
+        "approvedPreviewMatch": null
+      },
+      {
+        "size": 56,
+        "shiftDownPixels": 7,
+        "bottomStart": 45,
+        "baseline": 52,
+        "boundaryPixels": 186,
+        "edgeColor": "#8A8F98",
+        "approvedPreviewMatch": null
+      },
+      {
+        "size": 64,
+        "shiftDownPixels": 8,
+        "bottomStart": 52,
+        "baseline": 60,
+        "boundaryPixels": 213,
+        "edgeColor": "#8A8F98",
+        "approvedPreviewMatch": null
+      },
+      {
+        "size": 128,
+        "shiftDownPixels": 16,
+        "bottomStart": 105,
+        "baseline": 121,
+        "boundaryPixels": 444,
+        "edgeColor": "#8A8F98",
+        "approvedPreviewMatch": null
+      },
+      {
+        "size": 256,
+        "shiftDownPixels": 32,
+        "bottomStart": 212,
+        "baseline": 244,
+        "boundaryPixels": 902,
+        "edgeColor": "#8A8F98",
+        "approvedPreviewMatch": null
+      }
+    ]
+  }
+}

@@ -1,7 +1,15 @@
 //! Resolve deployment policy once; the portable path and argument rules stay intact.
 use super::*;
-use std::{ffi::OsString, path::Path, sync::atomic::AtomicUsize};
-use windows_sys::Win32::System::{LibraryLoader::GetProcAddress, SystemInformation::*};
+use std::{
+    ffi::OsString, io::Read, os::windows::ffi::OsStrExt, path::Path, sync::atomic::AtomicUsize,
+};
+use windows_sys::Win32::System::{
+    LibraryLoader::GetProcAddress, Registry::*, SystemInformation::*, Threading::*,
+};
+
+pub const INSTALLED_ID: &str = "Aldetl.TypingVE.Installed";
+const INSTALL_KEY: &str = r"Software\Aldetl\TypingVE\Install";
+const MARKER: &str = "TypingVE.Installed.v1";
 
 static CONTEXT: OnceLock<Context> = OnceLock::new();
 
@@ -15,7 +23,9 @@ pub struct Context {
     pub log: PathBuf,
     pub language_preference: Option<PathBuf>,
     pub family: Option<String>,
+    pub installed: bool,
     pub show: bool,
+    pub maintenance: bool,
 }
 
 pub fn context() -> Option<&'static Context> {
@@ -23,6 +33,146 @@ pub fn context() -> Option<&'static Context> {
 }
 pub fn packaged() -> bool {
     context().is_some_and(|context| context.family.is_some())
+}
+pub fn installed() -> bool {
+    context().is_some_and(|context| context.installed)
+}
+
+fn identity_error() -> Message {
+    msg!(
+        "install.identity",
+        "Installed TypingVE registration or installation marker is invalid. Run Setup to repair this installation."
+    )
+}
+
+fn local_data() -> Result<PathBuf, Message> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|path| {
+            path.is_absolute()
+                && path.as_os_str().encode_wide().count() <= 200
+                && path.to_str().is_some_and(|text| {
+                    let bytes = text.as_bytes();
+                    bytes.len() > 3
+                        && bytes[0].is_ascii_alphabetic()
+                        && bytes[1] == b':'
+                        && matches!(bytes[2], b'\\' | b'/')
+                })
+        })
+        .ok_or_else(|| {
+            msg!(
+                "install.local_data",
+                "Cannot locate an absolute LOCALAPPDATA folder for installed TypingVE."
+            )
+        })
+}
+
+fn registered_path(value: &str) -> Result<Option<PathBuf>, Message> {
+    let mut buffer = [0u16; 1024];
+    let mut bytes = std::mem::size_of_val(&buffer) as u32;
+    let code = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            wide(INSTALL_KEY).as_ptr(),
+            wide(value).as_ptr(),
+            RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY,
+            std::ptr::null_mut(),
+            buffer.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    match code {
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(None),
+        ERROR_SUCCESS => {
+            let end = buffer
+                .iter()
+                .position(|&c| c == 0)
+                .ok_or_else(identity_error)?;
+            let path =
+                PathBuf::from(String::from_utf16(&buffer[..end]).map_err(|_| identity_error())?);
+            if !path.is_absolute() {
+                return Err(identity_error());
+            }
+            Ok(Some(path))
+        }
+        _ => Err(operation(
+            identity_error(),
+            std::io::Error::from_raw_os_error(code as i32),
+        )),
+    }
+}
+
+fn installed_at(
+    directory: &Path,
+    base: Option<&Path>,
+    active: Option<&Path>,
+) -> Result<bool, Message> {
+    let canonical = std::fs::canonicalize(directory).map_err(|e| operation(identity_error(), e))?;
+    let bound = active
+        .and_then(|p| std::fs::canonicalize(p).ok())
+        .is_some_and(|p| p == canonical);
+    // A failed conventional install must not block an unrelated portable copy.
+    for path in std::iter::once(directory).chain(base.filter(|_| bound)) {
+        if path
+            .join(".setup/transaction.ini")
+            .try_exists()
+            .map_err(|e| operation(identity_error(), e))?
+        {
+            return Err(identity_error());
+        }
+    }
+    let marker = match std::fs::File::open(directory.join("typingve.install")) {
+        Ok(file) => {
+            let mut text = String::new();
+            file.take(65)
+                .read_to_string(&mut text)
+                .map_err(|e| operation(identity_error(), e))?;
+            if text.len() > 64 || text.trim_end_matches(['\r', '\n']) != MARKER {
+                return Err(identity_error());
+            }
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(operation(identity_error(), e)),
+    };
+    if !marker {
+        return if bound {
+            Err(identity_error())
+        } else {
+            Ok(false)
+        };
+    }
+    let below_base = base.is_some_and(|base| {
+        std::fs::canonicalize(base).is_ok_and(|p| p == canonical)
+            || std::fs::canonicalize(base.join("versions")).is_ok_and(|p| canonical.starts_with(p))
+    });
+    if bound && below_base {
+        Ok(true)
+    } else {
+        Err(identity_error())
+    }
+}
+
+pub fn check_maintenance() -> Result<(), Message> {
+    let path = local_data()?;
+    let path = path
+        .to_str()
+        .ok_or_else(identity_error)?
+        .trim_end_matches(['\\', '/'])
+        .replace('\\', "/");
+    let name = wide(&format!(r"Global\TypingVE.Maintenance.{path}"));
+    let handle = unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) };
+    if handle != 0 {
+        unsafe {
+            CloseHandle(handle);
+        }
+    } else if unsafe { GetLastError() } == ERROR_FILE_NOT_FOUND {
+        return Ok(());
+    }
+    Err(msg!(
+        "install.busy",
+        "TypingVE installation or removal is in progress. Try again after Setup finishes."
+    ))
 }
 pub fn initialize(context: Context) -> Result<(), Message> {
     CONTEXT.set(context).map_err(|_| {
@@ -92,21 +242,41 @@ pub fn package_family() -> Result<Option<String>, Message> {
 
 impl Context {
     pub fn resolve(directory: PathBuf, family: Option<String>) -> Result<Self, Message> {
+        let installed = if family.is_none() {
+            installed_at(
+                &directory,
+                registered_path("BasePath")?.as_deref(),
+                registered_path("Path")?.as_deref(),
+            )?
+        } else {
+            false
+        };
         let cache = if family.is_some() {
             Some(super::store::local_cache()?)
+        } else if installed {
+            Some(local_data()?.join("xdetail"))
         } else {
             None
         };
-        Self::paths(directory, family, cache, vec![])
+        Self::paths(directory, family, cache, installed, vec![])
+    }
+
+    pub fn instance_key(&self) -> Option<&str> {
+        self.family.as_deref().or(if self.installed {
+            Some(INSTALLED_ID)
+        } else {
+            None
+        })
     }
 
     fn paths(
         directory: PathBuf,
         family: Option<String>,
         cache: Option<PathBuf>,
+        installed: bool,
         arguments: Vec<OsString>,
     ) -> Result<Self, Message> {
-        let portable = family.is_none();
+        let portable = family.is_none() && !installed;
         let root = if portable {
             directory.clone()
         } else {
@@ -139,22 +309,35 @@ impl Context {
                 Some(root.join("language.txt"))
             },
             family,
+            installed,
             show: false,
+            maintenance: false,
         };
         context.arguments(arguments)
     }
 
     pub fn arguments(mut self, arguments: Vec<OsString>) -> Result<Self, Message> {
-        let portable = self.family.is_none();
+        let portable = self.family.is_none() && !self.installed;
         if !portable {
+            if self.installed && arguments == [OsString::from("--prepare-install")] {
+                self.maintenance = true;
+                return Ok(self);
+            }
             self.show = match arguments.as_slice() {
                 [] => true,
                 [argument] if argument == "--startup" => false,
                 _ => {
-                    return Err(msg!(
-                        "store.arguments",
-                        "The installed MSIX accepts only an ordinary launch or --startup. Path overrides are available in the portable edition."
-                    ));
+                    return Err(if self.installed {
+                        msg!(
+                            "install.arguments",
+                            "Installed TypingVE accepts only an ordinary launch, --startup, or --prepare-install. Path overrides are available in the portable edition."
+                        )
+                    } else {
+                        msg!(
+                            "store.arguments",
+                            "The installed MSIX accepts only an ordinary launch or --startup. Path overrides are available in the portable edition."
+                        )
+                    });
                 }
             };
         } else {
@@ -184,7 +367,7 @@ impl Context {
     }
 
     pub fn prepare_data(&self) -> Result<(), Message> {
-        if self.family.is_none() {
+        if self.family.is_none() && !self.installed {
             return Ok(());
         }
         let root = self.config.parent().unwrap();
@@ -268,13 +451,93 @@ fn seed(defaults: &Path, root: &Path) -> Result<(), Message> {
 mod tests {
     use super::*;
     #[test]
+    fn installed_paths_are_managed_and_maintenance_is_not_a_portable_or_store_option() {
+        let make = |args| {
+            Context::paths(
+                r"C:\Programs\TypingVE\versions\one".into(),
+                None,
+                Some(r"C:\User\Local\xdetail".into()),
+                true,
+                args,
+            )
+        };
+        let context = make(vec![]).unwrap();
+        assert_eq!(
+            context.config,
+            PathBuf::from(r"C:\User\Local\xdetail\typing\configuration.ini")
+        );
+        assert_eq!(
+            context.language_preference,
+            Some(context.config.parent().unwrap().join("language.txt"))
+        );
+        assert_eq!(context.instance_key(), Some(INSTALLED_ID));
+        assert!(context.show);
+        assert!(!make(vec!["--startup".into()]).unwrap().show);
+        assert!(make(vec!["--prepare-install".into()]).unwrap().maintenance);
+        assert!(make(vec!["--prepare-install".into(), "--startup".into()]).is_err());
+        assert!(make(vec!["--config".into(), "other.ini".into()]).is_err());
+        assert!(
+            Context::paths(
+                r"C:\Package".into(),
+                Some("Family".into()),
+                Some(r"C:\Cache".into()),
+                false,
+                vec!["--prepare-install".into()]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn installed_identification_binds_marker_registry_and_version_directory() {
+        let base = std::env::temp_dir().join(format!(
+            "typing-installed-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let active = base.join("versions/current");
+        let other = base.join("versions/other");
+        std::fs::create_dir_all(&active).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        assert!(!installed_at(&active, None, None).unwrap());
+        assert!(installed_at(&active, Some(&base), Some(&active)).is_err());
+        std::fs::write(active.join("typingve.install"), format!("{MARKER}\n")).unwrap();
+        assert!(installed_at(&active, Some(&base), Some(&active)).unwrap());
+        assert!(installed_at(&active, None, None).is_err());
+        assert!(installed_at(&active, Some(&base), Some(&other)).is_err());
+        assert!(installed_at(&active, Some(&other), Some(&active)).is_err());
+        std::fs::write(base.join("typingve.install"), format!("{MARKER}\n")).unwrap();
+        assert!(installed_at(&base, Some(&base), Some(&base)).unwrap());
+        std::fs::create_dir(base.join(".setup")).unwrap();
+        std::fs::write(base.join(".setup/transaction.ini"), "pending").unwrap();
+        assert!(installed_at(&base, Some(&base), Some(&base)).is_err());
+        assert!(installed_at(&base, None, None).is_err());
+        assert!(installed_at(&active, Some(&base), Some(&active)).is_err());
+        assert!(!installed_at(&other, Some(&base), Some(&active)).unwrap());
+        std::fs::remove_file(base.join(".setup/transaction.ini")).unwrap();
+        std::fs::write(active.join("typingve.install"), "unsupported").unwrap();
+        assert!(installed_at(&active, Some(&base), Some(&active)).is_err());
+        std::fs::write(
+            active.join("typingve.install"),
+            format!("{MARKER}{}", "\n".repeat(65)),
+        )
+        .unwrap();
+        assert!(installed_at(&active, Some(&base), Some(&active)).is_err());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn portable_overrides_do_not_move_discovery_or_implicitly_move_logs() {
         let directory = PathBuf::from(r"C:\Typing");
-        let defaults = Context::paths(directory.clone(), None, None, vec![]).unwrap();
+        let defaults = Context::paths(directory.clone(), None, None, false, vec![]).unwrap();
         let context = Context::paths(
             directory.clone(),
             None,
             None,
+            false,
             [
                 "--config",
                 r"D:\custom.ini",
@@ -291,7 +554,7 @@ mod tests {
         assert_eq!(context.config, PathBuf::from(r"D:\custom.ini"));
         assert_eq!(context.log, defaults.log);
         assert!(!context.show);
-        assert!(Context::paths(directory, None, None, vec!["--startup".into()]).is_err());
+        assert!(Context::paths(directory, None, None, false, vec!["--startup".into()]).is_err());
     }
     #[test]
     fn package_paths_and_launch_intent_cannot_escape_to_portable_overrides() {
@@ -300,6 +563,7 @@ mod tests {
                 r"C:\Package".into(),
                 Some("Test_family".into()),
                 Some(r"C:\User\LocalCache".into()),
+                false,
                 args,
             )
         };
@@ -354,6 +618,7 @@ mod tests {
             base.clone(),
             Some("Test_family".into()),
             Some(base.clone()),
+            false,
             vec![],
         )
         .unwrap();

@@ -16,6 +16,7 @@ mod startup;
 mod store;
 mod store_instance;
 mod ui;
+mod update_network;
 use typing_core::{JoinMessages, Message, MessageValue, msg};
 
 use inputsim::{Character, DOWN, Event, InputSim, UP};
@@ -51,6 +52,7 @@ const SHOW: usize = 1004;
 const TOGGLE: usize = 1005;
 const WM_DESKTOP: u32 = WM_APP + 5;
 const WM_STORE_SHOW: u32 = WM_APP + 86;
+static INSTALL_QUIT_FAILED: AtomicBool = AtomicBool::new(false);
 const MODIFIER_CODES: [u16; 8] = [160, 161, 162, 163, 164, 165, 91, 92];
 fn modifier_keys() -> [Key; 8] {
     MODIFIER_CODES.map(|code| Key::from_code(code).unwrap())
@@ -72,6 +74,7 @@ struct State {
     recorder: Option<typing_host::profiles::Recorder>,
     recorded_downs: BTreeSet<Key>,
     hotkey_registered: bool,
+    hotkey_id: i32,
     physical: BTreeSet<Key>,
     visible: BTreeSet<Key>,
     effective: BTreeSet<Key>,
@@ -117,6 +120,7 @@ struct Shared {
     diagnostic_events: std::sync::mpsc::SyncSender<DiagnosticEvent>,
     editor_active: AtomicBool,
     record_owner: AtomicU64,
+    settings_recording: AtomicBool,
 }
 
 impl Shared {
@@ -404,7 +408,8 @@ unsafe extern "system" fn keyboard_hook(code: i32, w: WPARAM, l: LPARAM) -> LRES
             state.recorded_downs.remove(&key);
         }
         consume = true;
-    } else if down && held_hotkey(&state, key) {
+    } else if down && !shared.settings_recording.load(Ordering::SeqCst) && held_hotkey(&state, key)
+    {
         if !repeated {
             unsafe {
                 PostMessageW(
@@ -1005,13 +1010,18 @@ fn worker(shared: Arc<Shared>, mut output: Output<WindowsBackend>) {
 }
 
 fn configure_hotkey(window: HWND, shared: &Shared, registered: bool) -> Result<(), Message> {
-    let (chord, current) = {
+    let (chord, current, id) = {
         let state = shared.state.lock().unwrap();
-        (state.core.config().global_hotkey, state.hotkey_registered)
+        (
+            state.core.config().global_hotkey,
+            state.hotkey_registered,
+            state.hotkey_id,
+        )
     };
     let Some(chord) = chord else {
         return Ok(());
     };
+    let registered = registered && !shared.settings_recording.load(Ordering::SeqCst);
     if current == registered {
         return Ok(());
     }
@@ -1019,12 +1029,12 @@ fn configure_hotkey(window: HWND, shared: &Shared, registered: bool) -> Result<(
         if registered {
             RegisterHotKey(
                 window,
-                1,
+                id,
                 hotkey_modifiers(chord) | MOD_NOREPEAT,
                 chord.key.code() as u32,
             )
         } else {
-            UnregisterHotKey(window, 1)
+            UnregisterHotKey(window, id)
         }
     };
     if success == 0 {
@@ -1092,7 +1102,10 @@ unsafe extern "system" fn main_window(window: HWND, message: u32, w: WPARAM, l: 
             0
         }
         WM_HOTKEY => {
-            if shared.record_owner.load(Ordering::SeqCst) != 0 {
+            if shared.record_owner.load(Ordering::SeqCst) != 0
+                || shared.settings_recording.load(Ordering::SeqCst)
+                || unsafe { IsWindowEnabled(window) } == 0
+            {
                 return 0;
             }
             let next = shared.state.lock().unwrap().host.toggle_target();
@@ -1130,6 +1143,9 @@ unsafe extern "system" fn main_window(window: HWND, message: u32, w: WPARAM, l: 
             );
             if quit {
                 if failed {
+                    if distribution::installed() {
+                        INSTALL_QUIT_FAILED.store(true, Ordering::SeqCst);
+                    }
                     unsafe {
                         MessageBoxW(
                             window,
@@ -1345,14 +1361,23 @@ fn run(runtime: &mut Option<store::Runtime>) -> Result<(), Message> {
     );
     let context = context.arguments(std::env::args_os().skip(1).collect())?;
     distribution::initialize(context.clone())?;
-    let mut instance = if let Some(family) = &context.family {
-        let Some(instance) = store_instance::Instance::enter(family, context.show)? else {
+    if context.maintenance {
+        return store_instance::shutdown_installed();
+    }
+    if context.installed {
+        distribution::check_maintenance()?;
+    }
+    let mut instance = if let Some(key) = context.instance_key() {
+        let Some(instance) = store_instance::Instance::enter(key, context.show)? else {
             return Ok(());
         };
         Some(instance)
     } else {
         None
     };
+    if context.installed {
+        distribution::check_maintenance()?;
+    }
     context.prepare_data()?;
     let config_path = context.config;
     let dll_path = context.inputsim;
@@ -1371,6 +1396,7 @@ fn run(runtime: &mut Option<store::Runtime>) -> Result<(), Message> {
             recorder: None,
             recorded_downs: BTreeSet::new(),
             hotkey_registered: false,
+            hotkey_id: 1,
             physical: BTreeSet::new(),
             visible: BTreeSet::new(),
             effective: BTreeSet::new(),
@@ -1392,6 +1418,7 @@ fn run(runtime: &mut Option<store::Runtime>) -> Result<(), Message> {
         diagnostic_events: event_sender,
         editor_active: AtomicBool::new(false),
         record_owner: AtomicU64::new(0),
+        settings_recording: AtomicBool::new(false),
     });
     SHARED
         .set(shared.clone())
@@ -1462,7 +1489,7 @@ fn run(runtime: &mut Option<store::Runtime>) -> Result<(), Message> {
     }
     message_loop();
     unsafe {
-        UnregisterHotKey(main, 1);
+        UnregisterHotKey(main, shared.state.lock().unwrap().hotkey_id);
     }
     logging::info("lifecycle", format_args!("joining worker"));
     let _ = worker.join();
@@ -1496,18 +1523,23 @@ fn main() {
     let mut runtime = None;
     if let Err(error) = run(&mut runtime) {
         logging::error("startup", format_args!("{error}"));
-        unsafe {
-            MessageBoxW(
-                0,
-                wide(&error).as_ptr(),
-                wide(&msg!("ui.typing_startup_error", "TypingVE startup error")).as_ptr(),
-                MB_OK | MB_ICONERROR,
-            );
+        if !std::env::args_os().skip(1).eq(["--prepare-install"]) {
+            unsafe {
+                MessageBoxW(
+                    0,
+                    wide(&error).as_ptr(),
+                    wide(&msg!("ui.typing_startup_error", "TypingVE startup error")).as_ptr(),
+                    MB_OK | MB_ICONERROR,
+                );
+            }
         }
         logging::shutdown();
         std::process::exit(1);
     }
     logging::shutdown();
+    if INSTALL_QUIT_FAILED.load(Ordering::SeqCst) {
+        std::process::exit(2);
+    }
 }
 
 #[cfg(test)]

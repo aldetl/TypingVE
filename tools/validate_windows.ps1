@@ -10,14 +10,16 @@ try {
     if (-not $LiveOnly) {
     cargo fmt --all --check
     if ($LASTEXITCODE -ne 0) { throw 'Formatting failed' }
-    cargo test --workspace --locked --offline
+    # Mac native harnesses are verified on macOS. In particular, a 32-bit
+    # native_updates.exe stub triggers Windows installer detection before main.
+    cargo test -p typing-core -p typing-host -p typing-windows --locked --offline
     if ($LASTEXITCODE -ne 0) { throw 'Tests failed' }
     cargo clippy --workspace --locked --offline --all-targets -- -D warnings
     if ($LASTEXITCODE -ne 0) { throw 'Lint checks failed' }
     cargo build --workspace --release --locked --offline
     if ($LASTEXITCODE -ne 0) { throw 'Release build failed' }
     if ($Architecture -eq 'x86') {
-        cargo +nightly-2026-04-15 test --workspace --target i686-win7-windows-msvc -Z build-std=std,test,panic_unwind --locked --offline
+        cargo +nightly-2026-04-15 test -p typing-core -p typing-host -p typing-windows --target i686-win7-windows-msvc -Z build-std=std,test,panic_unwind --locked --offline
         if ($LASTEXITCODE -ne 0) { throw 'Legacy x86 tests failed' }
         cargo +nightly-2026-04-15 clippy --workspace --target i686-win7-windows-msvc -Z build-std=std,test,panic_unwind --locked --offline --all-targets -- -D warnings
         if ($LASTEXITCODE -ne 0) { throw 'Legacy x86 lint checks failed' }
@@ -92,6 +94,16 @@ try {
         & (Join-Path $testTools 'native_ui.exe') $application $dll $configuration (Join-Path $projectRoot "target/native-ui-$Architecture.log") test |
             Tee-Object -FilePath "target/native-ui-$Architecture-live.log"
         if ($LASTEXITCODE -ne 0) { throw 'Native UI verification failed' }
+        $settingsTestRoot = Join-Path $projectRoot ("target/settings-native-$Architecture-" + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path (Join-Path $settingsTestRoot 'user/Typing') -Force | Out-Null
+        [IO.File]::WriteAllText((Join-Path $settingsTestRoot 'user/Typing/language.txt'), "en`n")
+        $settingsAppData = $env:LOCALAPPDATA
+        try {
+            $env:LOCALAPPDATA = Join-Path $settingsTestRoot 'user'
+            & (Join-Path $testTools 'settings_ui.exe') $application $dll $settingsTestRoot |
+                Tee-Object -FilePath (Join-Path $settingsTestRoot 'native-results.log')
+            if ($LASTEXITCODE -ne 0) { throw 'Windows Settings verification failed' }
+        } finally { $env:LOCALAPPDATA = $settingsAppData }
         $profileTestRoot = Join-Path $projectRoot ("target/profile-native-$Architecture-" + [guid]::NewGuid().ToString('N'))
         New-Item -ItemType Directory -Path $profileTestRoot | Out-Null
         # Exercise argument normalization through the real Save As/Import dialogs.
@@ -102,6 +114,12 @@ try {
         & (Join-Path $testTools 'language_ui.exe') $application $dll $languageTestRoot (Join-Path $projectRoot 'resources/languages') |
             Tee-Object -FilePath "target/language-ui-$Architecture-live.log"
         if ($LASTEXITCODE -ne 0) { throw 'Language UI verification failed' }
+        # Release builds use the real HTTPS adapter; deterministic version/error
+        # fixtures in update_ui.exe are exercised against a debug host separately.
+        $updateTestRoot = Join-Path $projectRoot ("target/update-native-$Architecture-" + [guid]::NewGuid().ToString('N'))
+        & (Join-Path $testTools 'update_ui.exe') $application $dll $updateTestRoot en --network |
+            Tee-Object -FilePath "target/update-ui-$Architecture-live.log"
+        if ($LASTEXITCODE -ne 0) { throw 'Update result UI/network verification failed' }
         if ($Portable) {
             $nativeTest = Join-Path $testTools 'native_ui.exe'
             Push-Location -LiteralPath ([IO.Path]::GetTempPath())

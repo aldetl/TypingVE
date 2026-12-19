@@ -18,6 +18,10 @@ The locked Windows dependency graph uses `windows-sys` 0.52.0, `windows-targets`
 
 The source lockfile records the resolved packages and checksums. Package production must retain the license notices from the actual components used for the selected target. The shared texts included here are [licenses/windows-rs-LICENSE-APACHE.txt](licenses/windows-rs-LICENSE-APACHE.txt) and [licenses/windows-rs-LICENSE-MIT.txt](licenses/windows-rs-LICENSE-MIT.txt); component-specific notices remain applicable.
 
+## JSON release metadata
+
+The shared host uses `serde_json` to validate update metadata. Its resolved Serde, numeric-formatting and other registry dependencies are identified in `Cargo.lock`. Their original MIT/Apache-2.0 or other applicable component license texts are collected from the actual resolved sources by Windows package production, alongside the Windows component notices. These component licenses remain separate from TypingVE's license. See [Serde](https://github.com/serde-rs/serde) and [Serde JSON](https://github.com/serde-rs/json).
+
 ## Rust standard library
 
 Windows binaries also include Rust standard-library code. Preserve the copyright and third-party notices supplied by the actual Rust toolchain used for the build. The existing packaging script copies that toolchain's `COPYRIGHT-library.html` into the package's `licenses/` directory; this source snapshot does not substitute one toolchain's notice inventory for another's.

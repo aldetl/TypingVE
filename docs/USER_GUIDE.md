@@ -10,6 +10,14 @@ Install TypingVE from Microsoft Store, quit any portable copy, then open TypingV
 
 The first launch creates editable defaults in `%LOCALAPPDATA%\Packages\<package-family>\LocalCache\typing\`. Windows assigns the package family. This folder holds `configuration.ini`, `profiles`, `language.txt`, `window-size.txt`, and diagnostic logs. Updates preserve existing data. LocalCache is excluded from Windows app-data backup/restore; copy your configuration and profiles outside package app data before uninstalling or resetting the app. Use **Import** to copy portable mappings. Portable preferences and startup registration are not migrated. Installed resources are read-only; portable command-line path overrides are unavailable.
 
+### Setup edition
+
+Run the matching Windows x64 or x86 Setup package to install for your current user, then open **TypingVE** from Start. Setup does not launch the app or enable sign-in startup automatically. Explicit launch shows the main window; closing or minimizing hides it in the tray. Quit any other edition before using it.
+
+Choose the program folder during first installation; the default is `%LOCALAPPDATA%\Programs\TypingVE\`. `TypingVE.exe` is directly inside that folder. Upgrades retain the chosen location. Your editable configuration, profiles, preferences and logs are separate under `%LOCALAPPDATA%\xdetail\typing\`. Defaults are created only for a new data folder. Upgrades and reinstall preserve existing data; portable and Store data are not imported automatically. Use **Import** for mappings you want to copy.
+
+Run Setup again to maintain an existing installation. Choose **Upgrade** for a newer version, **Repair / Reinstall** for the same version, or the explicit architecture switch when changing between x64 and x86. Choose **Uninstall** here or in Windows **Settings > Apps > Installed apps** to remove it. Uninstall retains your data folder and removes only the installed edition's program files and integration. To change the program folder, uninstall, then run Setup again and choose the new folder. Resolve any save or Quit warning before continuing; Setup waits for normal cleanup and will not force-close the app. Keep a separate backup of your profiles and configuration.
+
 ### Portable edition
 
 1. Extract the portable ZIP into a folder. Keep `TypingVE.exe`, `inputsim.dll`, `configuration.ini`, and the `profiles` and `languages` folders together.
@@ -38,7 +46,11 @@ Use these controls to manage TypingVE:
 
 The tray menu lists **Show Window**, the **Enable/Disable** toggle, and **Exit**, in that order. Disable finishes output cleanup before stopping recognition. After a cleanup failure, use the tray toggle to retry the lifecycle change.
 
-Open **Help** for a short introduction and examples of Vim and Emacs style caret movement and shortcut mapping. Select **Open User Guide…** below the examples to read this full guide in a separate resizable dialog with formatted headings, lists, tables, and inline text. The guide is read-only and scrollable; you can select and copy its text. Use **Close**, **Escape**, or the title-bar close button to return to Help. To check the application version, select **About** beside Open User Guide….
+Open **Help** for a short introduction and examples of Vim and Emacs style caret movement and shortcut mapping. Select **Open User Guide…** in Help to read this full guide in a separate resizable dialog with formatted headings, lists, tables, and inline text. The guide is read-only and scrollable; you can select and copy its text. Use **Close**, **Escape**, or the title-bar close button to return to Help. To check the application version, select **About** beside Open User Guide….
+
+Select **Check for Updates…** in Help to check manually. The portable and Setup editions read release information from xdetail.org and offers **Open Release Page** when a newer compatible version exists. Versions ending in `-beta` participate in the same numeric ordering. The Microsoft Store edition queries Microsoft Store and offers **Open Microsoft Store** for available updates; development MSIX installations cannot use Store checking. A failed check reports an error and allows **Check Again**. Closing the result view cancels waiting without changing mappings or drafts. TypingVE does not check in the background, download packages or install updates itself.
+
+An update check sends no keyboard events, profiles or diagnostic logs. The destination necessarily receives connection information such as your IP address. For Setup updates, choose Setup on the release page and rerun it. For portable updates, use normal **Exit** before replacing the matched runtime files and preserve your configuration/profiles. Microsoft Store services manage Store installations independently.
 
 ## Use command mode and shortcuts
 
@@ -144,7 +156,7 @@ Open **Settings** and check **Start with Windows** to start TypingVE in the syst
 
 If you move the portable TypingVE folder, enable the option again from its new location. If a change fails, Settings displays the error and keeps the preceding checkbox state. If the setting cannot be read, reopen Settings to retry. Windows Startup Apps controls or organization policy can separately prevent automatic launch.
 
-Other application preferences live in `configuration.ini` beside the executable. They include the global enable/disable shortcut, automatic command-mode exit, and cursor feedback. Edit this file and restart TypingVE to change them.
+The Settings shortcut, auto-exit and command-mode pointer indicator controls save to `configuration.ini` and take effect immediately. Manual file edits, including feedback appearance settings, take effect after restarting TypingVE.
 
 The bundled settings use `hotkey=Control+U`, `mode_auto_exit=on`, and `mode_auto_exit_time=2`. Cursor feedback accepts `mode_cursor_tip=on` or `off`; the older `mode_mouse_tip` name is also supported. If both names appear, `mode_cursor_tip` takes precedence, and both supplied values must be valid.
 
@@ -153,6 +165,14 @@ Successful profile activation remembers the profile under `[profiles] active`. R
 TypingVE stores the remembered window size and diagnostic log under `%LOCALAPPDATA%\Typing`, with user-profile and temporary-directory fallbacks. Diagnostic logging runs automatically in the background for troubleshooting. It preserves history across launches, keeping `typing.log` and up to three archives (`typing.log.1` through `.3`), each limited to 1 MiB. The `.lock` file coordinates access and may remain beside them.
 
 Logging failures are silently ignored. A busy logger may drop messages, and the last messages may be lost when TypingVE exits; logging never waits for disk writes before letting the app continue or quit. Normal logs contain lifecycle context and failures, not a record of your typing or every successful command.
+
+In **Settings**, **Start with Windows** appears directly after Language. The remaining options apply immediately and preserve your profile draft:
+
+- **Enable/disable shortcut**: choose Record…, press and release Control or Alt plus a key (optionally Shift), or press Escape to cancel. Clear removes the shortcut. Registration conflicts or save failures preserve the previous value.
+- **Auto-exit command mode after**: enable inactivity exit and enter a whole number of seconds. Press Enter or leave the field to save; use the stepper to change one second at a time. Turning it off disables the field and stepper.
+- **Show command-mode indicator near pointer**: show or hide command-mode feedback. Windows Caps Lock feedback remains independent.
+
+Each option displays its own error. Failed saves restore the confirmed settings. The Settings panel omits static descriptions and scrolls when its controls need more space.
 
 ## Troubleshoot
 
@@ -165,7 +185,7 @@ Check these conditions if TypingVE does not behave as expected:
 | Saved mappings do not take effect | Choose the profile for editing, then use **Set as active** to apply it. Saving alone does not change running mappings. Use Set as active again to retry a failed activation. |
 | Startup reports an invalid application configuration | Correct the file at the reported path, then restart. TypingVE exits before starting keyboard handling and leaves the file unchanged. |
 | Startup opens profile recovery | Select a valid profile in Mapping Profile, or create and save one, then use Set as active. Commands remain unavailable until recovery succeeds. |
-| The global toggle cannot be registered | Quit another TypingVE or Aldetl instance using that shortcut, or configure a different shortcut and restart. |
+| The global toggle cannot be registered | Quit another TypingVE or Aldetl instance using that shortcut, or record a different shortcut in Settings. |
 | Closing the window does not stop TypingVE | Use **Disable** to stop command recognition or tray **Exit** to quit. |
 
 The **Event diagnostics** tab shows keyboard input events. Use **Show keyboard events** to control the display. The keyboard event table fills the available space.
