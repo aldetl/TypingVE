@@ -32,6 +32,8 @@ Emacs-style shortcuts combine a modifier with a letter, so movement works withou
 
 ## Get started
 
+Windows direct-download Setup and portable packages have no Authenticode signature. Windows may show an unknown-publisher or SmartScreen warning. Microsoft supplies the Store edition's package signature separately.
+
 Extract the complete portable package into a folder. Keep `TypingVE.exe`, `inputsim.dll`, `configuration.ini`, and the `profiles/` and `languages/` folders together, and quit any other TypingVE or Aldetl instance using the same global shortcut.
 
 1. Run `TypingVE.exe`. It starts enabled in the Windows notification area (the tray).
@@ -349,7 +351,9 @@ For Windows x86 with Windows 7 compatibility, use `nightly-2026-04-15`, `rust-sr
 
 `tools/package_installer.ps1` builds a portable ZIP and matching per-user Setup EXE for `-Architecture x64` or `x86`. Run `tools/provision_installer_compiler.ps1` once to provision the pinned Inno Setup 6.7.4 compiler, or supply its path with `-CompilerPath`; expected compiler/source hashes are in `packaging/windows/compiler.json`. Packaging remains offline except production code-signing timestamps. Candidate directories are preserved rather than overwritten.
 
-For an unsigned local test candidate, use `./tools/package_installer.ps1 -Architecture x64 -Development`. Production additionally requires `-CertificateThumbprint` for a valid CurrentUser code-signing identity and Windows SDK SignTool. Unsigned development artifacts are explicitly unsuitable for public release. Packaging alone establishes neither installation qualification nor owner acceptance.
+For the approved Windows 1.6.0 direct-release candidates, use `./tools/package_installer.ps1 -Architecture x64 -UnsignedRelease` (or `x86`). This mode verifies that Setup and the paired runtime binaries are Authenticode-unsigned and records the choice in both inventories. The app and installer use ordinary product/version branding; signing-state disclosure belongs in release/download documents.
+
+`-Development` remains a separate local-test mode, and the two switches are mutually exclusive. Without either switch, the existing certificate-backed mode requires `-CertificateThumbprint` for a valid CurrentUser code-signing identity and Windows SDK SignTool. No signing credential is needed for the approved unsigned direct release. Packaging alone establishes neither installation qualification, owner acceptance nor permission to publish.
 
 Setup adds a current-user Start menu entry and uninstall registration. Choose the program folder on first installation (default `%LOCALAPPDATA%\Programs\TypingVE`); `TypingVE.exe` and its resources are directly inside it. Upgrades retain that location and migrate the earlier versioned layout. Active configuration/profiles/preferences/logs use `%LOCALAPPDATA%\xdetail\typing`. Upgrade requests normal Quit and keeps prior program snapshots in `.setup/recovery` before replacement; pending transactions block runtime admission until repaired. Uninstall retains user data. Portable behavior and files remain separate.
 

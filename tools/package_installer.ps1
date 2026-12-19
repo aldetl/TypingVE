@@ -2,9 +2,10 @@
 .SYNOPSIS
 Build matching portable ZIP and per-user Setup artifacts without installation.
 .DESCRIPTION
-Provision Inno Setup 6.7.4 first. Production requires a trusted code-signing
-certificate in CurrentUser\My. -Development creates explicitly unsigned local
-test candidates and never makes them suitable for public publication.
+Provision Inno Setup 6.7.4 first. -UnsignedRelease creates the approved direct
+release candidates; -Development is a separate local-test mode. Without either
+switch, signing requires a valid CurrentUser\My certificate. Packaging alone
+never establishes public-release readiness.
 #>
 [CmdletBinding()]
 param(
@@ -13,10 +14,15 @@ param(
     [string]$CompilerPath,
     [string]$OutputRoot,
     [switch]$Development,
+    [switch]$UnsignedRelease,
     [string]$CertificateThumbprint,
     [string]$TimestampUrl = 'https://timestamp.digicert.com'
 )
 $ErrorActionPreference = 'Stop'
+if ($Development -and $UnsignedRelease) { throw '-Development and -UnsignedRelease are mutually exclusive.' }
+if (($Development -or $UnsignedRelease) -and $CertificateThumbprint) { throw 'A non-signing mode cannot select -CertificateThumbprint.' }
+$productionSigning = -not ($Development -or $UnsignedRelease)
+$releaseMode = if ($Development) { 'development' } elseif ($UnsignedRelease) { 'unsigned-release' } else { 'signed-release' }
 $projectRoot = Split-Path -Parent $PSScriptRoot
 if (-not $CompilerPath) { $CompilerPath = Join-Path $projectRoot 'target/tool-cache/inno-6.7.4/compiler/ISCC.exe' }
 $CompilerPath = (Resolve-Path -LiteralPath $CompilerPath).Path
@@ -28,8 +34,8 @@ foreach ($file in $compilerPin.files.PSObject.Properties) {
     if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $file.Value) { throw "Compiler does not match the Inno Setup $compilerVersion pin: $($file.Name)" }
 }
 $signTool = $null
-if (-not $Development) {
-    if ($CertificateThumbprint -notmatch '^[0-9A-Fa-f]{40}$') { throw 'Production requires -CertificateThumbprint. Use -Development only for unsigned local tests.' }
+if ($productionSigning) {
+    if ($CertificateThumbprint -notmatch '^[0-9A-Fa-f]{40}$') { throw 'Production requires -CertificateThumbprint for signing. Use -UnsignedRelease for approved direct candidates or -Development for local tests.' }
     $certificate = Get-Item -LiteralPath "Cert:\CurrentUser\My\$CertificateThumbprint"
     if (-not $certificate.HasPrivateKey -or $certificate.NotAfter -le (Get-Date) -or
         $certificate.EnhancedKeyUsageList.ObjectId.Value -notcontains '1.3.6.1.5.5.7.3.3') { throw 'Select a valid code-signing certificate with a private key.' }
@@ -38,10 +44,10 @@ if (-not $Development) {
         Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'x64/signtool.exe') } | Sort-Object Name | Select-Object -Last 1
     if (-not $sdk) { throw 'Windows SDK SignTool is required for production.' }
     $signTool = Join-Path $sdk.FullName 'x64/signtool.exe'
-} elseif ($CertificateThumbprint) { throw '-Development cannot also select production signing.' }
+}
 
 if (-not $OutputRoot) {
-    $channel = if ($Development) { 'installer-development' } else { 'installer' }
+    $channel = if ($Development) { 'installer-development' } elseif ($UnsignedRelease) { 'installer-unsigned-release' } else { 'installer' }
     $OutputRoot = "target/dist/$channel/$((Get-Date).ToString('yyyyMMdd-HHmmss'))-$Architecture"
 }
 $output = [IO.Path]::GetFullPath($(if ([IO.Path]::IsPathRooted($OutputRoot)) { $OutputRoot } else { Join-Path $projectRoot $OutputRoot }))
@@ -88,7 +94,7 @@ try {
     $version = $portable.version
     if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Installer currently requires numeric major.minor.patch.' }
     if ((Get-FileHash -LiteralPath $portable.archive -Algorithm SHA256).Hash -ne $portable.archiveSha256) { throw 'Portable candidate hash changed.' }
-    if (-not $Development) {
+    if ($productionSigning) {
         Invoke-Sign (Join-Path $portable.extractedPackage 'TypingVE.exe')
         Invoke-Sign (Join-Path $portable.extractedPackage 'inputsim.dll')
         $portable.files = Get-Inventory $portable.extractedPackage
@@ -105,6 +111,17 @@ try {
         $portable | Add-Member -NotePropertyName signatureStatus -NotePropertyValue 'Valid' -Force
         $portable | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $portableReportPath[0].FullName -Encoding utf8
     }
+    $runtimeSignatures = @('TypingVE.exe','inputsim.dll' | ForEach-Object {
+        [string](Get-AuthenticodeSignature -LiteralPath (Join-Path $portable.extractedPackage $_)).Status
+    })
+    if ($UnsignedRelease -and @($runtimeSignatures | Where-Object { $_ -ne 'NotSigned' }).Count) {
+        throw 'Unsigned direct-release runtime files must have no Authenticode signature.'
+    }
+    foreach ($property in @{
+        releaseMode=$releaseMode; development=[bool]$Development; unsignedRelease=[bool]$UnsignedRelease
+        productionSigning=$productionSigning; signatureStatus=($runtimeSignatures | Select-Object -Unique) -join ','
+    }.GetEnumerator()) { $portable | Add-Member -NotePropertyName $property.Key -NotePropertyValue $property.Value -Force }
+    $portable | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $portableReportPath[0].FullName -Encoding utf8
     $payload = Join-Path $output 'payload'
     New-Item -ItemType Directory -Path $payload | Out-Null
     foreach ($entry in $portable.files) {
@@ -136,8 +153,10 @@ The runtime requires no separately installed framework. See USER_GUIDE.md and
 licenses/Typing for instructions and required license/notice material.
 Windows 11 is the installer target. Clean-system, legacy OS and full hardware/
 accessibility qualification are not established by package creation.
-Development unsigned candidate: $([bool]$Development). Unsigned development
-artifacts are for local testing and are unsuitable for public release.
+$(if ($Development) { 'Development candidate for local testing only.' }
+  elseif ($UnsignedRelease) { 'Direct-download candidate without an Authenticode signature. Windows may show an unknown-publisher or SmartScreen warning.' }
+  else { 'Certificate-signed direct-download candidate.' })
+Package creation does not establish release qualification or owner acceptance.
 "@
     [IO.File]::WriteAllText((Join-Path $payload 'README.txt'), $readme, [Text.UTF8Encoding]::new($false))
     $programFiles = @((Get-Inventory $payload | ForEach-Object { $_.path }); 'typingve.files') | Sort-Object
@@ -151,6 +170,7 @@ artifacts are for local testing and are unsuitable for public release.
     $compilerArguments = @('/Q', ('/DPayload='+$payload), ('/DVersion='+$version), ('/DArchitecture='+$Architecture),
         ('/DPayloadId='+$payloadId), ('/DIcon='+(Join-Path $projectRoot 'typing-windows/res/main.ico')), ('/O'+$output))
     if ($Development) { $compilerArguments += '/DDevelopment=1' }
+    elseif ($UnsignedRelease) { $compilerArguments += '/DUnsignedRelease=1' }
     else {
         $signedCache = Join-Path $output 'signed-uninstallers'
         New-Item -ItemType Directory -Path $signedCache | Out-Null
@@ -161,15 +181,18 @@ artifacts are for local testing and are unsuitable for public release.
     & $CompilerPath @compilerArguments $script *> (Join-Path $output 'compiler.log')
     if ($LASTEXITCODE -ne 0) { throw "Inno compilation failed; see $output/compiler.log" }
     $archive = Join-Path $output "TypingVE-$version-win-$Architecture-setup.exe"
-    if (-not $Development -and (Get-AuthenticodeSignature -LiteralPath $archive).Status -ne 'Valid') { throw 'Final Setup signature is not valid.' }
+    $signatureStatus = [string](Get-AuthenticodeSignature -LiteralPath $archive).Status
+    if ($productionSigning -and $signatureStatus -ne 'Valid') { throw 'Final Setup signature is not valid.' }
+    if ($UnsignedRelease -and $signatureStatus -ne 'NotSigned') { throw 'Unsigned direct-release Setup must have no Authenticode signature.' }
     $typingPaths = @('Cargo.toml','Cargo.lock','typing-core','typing-host','typing-windows','resources',
         'tools','packaging/windows','licenses','LICENSE','NOTICE','ARTWORK-LICENSE.md','THIRD_PARTY_NOTICES.md',
         'docs/USER_GUIDE.md','docs/assets/command-mode-movement.png')
     $report = [ordered]@{
         applicationVersion=$version; architecture=$Architecture; target=$portable.target
         productId='Aldetl.TypingVE.Installed'; builtUtc=[DateTime]::UtcNow.ToString('o')
-        development=[bool]$Development; productionSigning=(-not $Development); suitableForPublicRelease=$false
-        signatureStatus=[string](Get-AuthenticodeSignature -LiteralPath $archive).Status
+        releaseMode=$releaseMode; development=[bool]$Development; unsignedRelease=[bool]$UnsignedRelease
+        productionSigning=$productionSigning; suitableForPublicRelease=$false
+        signatureStatus=$signatureStatus
         archive=$archive; archiveBytes=(Get-Item -LiteralPath $archive).Length
         archiveSha256=(Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
         payload=$payload; payloadId=$payloadId; versionFolder=$versionFolder; layout='flat-v2'; files=$inventory
@@ -183,5 +206,5 @@ artifacts are for local testing and are unsuitable for public release.
     }
     $reportPath = Join-Path $output "TypingVE-$version-win-$Architecture-setup.manifest.json"
     $report | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $reportPath -Encoding utf8
-    [pscustomobject]@{installer=$archive; portable=$portable.archive; report=$reportPath; development=[bool]$Development}
+    [pscustomobject]@{installer=$archive; portable=$portable.archive; report=$reportPath; releaseMode=$releaseMode; development=[bool]$Development}
 } finally { Pop-Location }

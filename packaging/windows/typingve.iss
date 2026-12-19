@@ -24,12 +24,16 @@ AppVersion={#Version}
 AppPublisher=Aldetl
 AppPublisherURL=https://xdetail.org/typing/
 #ifdef Development
-AppVerName=TypingVE {#Version} (unsigned development candidate)
+AppVerName=TypingVE {#Version} (development candidate)
 #else
 AppVerName=TypingVE {#Version}
+#endif
+#if !defined(Development) && !defined(UnsignedRelease)
 SignTool=release
 SignedUninstaller=yes
 SignedUninstallerDir={#SignedUninstallerDir}
+#else
+SignedUninstaller=no
 #endif
 DefaultDirName={localappdata}\Programs\TypingVE
 DefaultGroupName=TypingVE

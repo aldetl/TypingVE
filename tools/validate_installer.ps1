@@ -19,6 +19,18 @@ function Read-Candidate([string]$Path) {
         if((Get-FileHash -LiteralPath (Join-Path $candidate.payload $file.path) -Algorithm SHA256).Hash -ne $file.sha256) {throw "Payload changed: $($file.path)"}
     }
     $portable=Get-Content -LiteralPath $candidate.portableReport -Raw | ConvertFrom-Json
+    if($candidate.unsignedRelease){
+        if($candidate.development -or $candidate.productionSigning -or $candidate.releaseMode -ne 'unsigned-release' -or
+            $candidate.signatureStatus -ne 'NotSigned' -or -not $portable.unsignedRelease -or
+            $portable.development -or $portable.productionSigning -or $portable.releaseMode -ne 'unsigned-release' -or
+            $portable.signatureStatus -ne 'NotSigned'){
+            throw 'Unsigned release mode is inconsistent with the paired manifests.'
+        }
+        foreach($pe in @($candidate.archive,(Join-Path $candidate.payload 'TypingVE.exe'),(Join-Path $candidate.payload 'inputsim.dll'),
+            (Join-Path $portable.extractedPackage 'TypingVE.exe'),(Join-Path $portable.extractedPackage 'inputsim.dll'))){
+            if((Get-AuthenticodeSignature -LiteralPath $pe).Status -ne 'NotSigned'){throw "Unexpected Authenticode signature: $pe"}
+        }
+    }
     if((Get-FileHash -LiteralPath $portable.archive -Algorithm SHA256).Hash -ne $portable.archiveSha256) {throw 'Portable ZIP changed.'}
     foreach($file in $portable.files) {
         if((Get-FileHash -LiteralPath (Join-Path $portable.extractedPackage $file.path) -Algorithm SHA256).Hash -ne $file.sha256) {throw "Portable payload changed: $($file.path)"}
@@ -110,6 +122,11 @@ function Verify-Installed($Artifact) {
     $expected=if($Artifact.layout -eq 'flat-v2'){$base}else{Join-Path (Join-Path $base 'versions') $Artifact.versionFolder}
     Assert ($path -eq $expected) 'active registered payload'
     foreach($file in $Artifact.files){Assert ((Get-FileHash -LiteralPath (Join-Path $path $file.path) -Algorithm SHA256).Hash -eq $file.sha256) ("installed "+$file.path)}
+    if($Artifact.unsignedRelease){
+        foreach($pe in @('TypingVE.exe','inputsim.dll','unins000.exe')){
+            Assert ((Get-AuthenticodeSignature -LiteralPath (Join-Path $base $pe)).Status -eq 'NotSigned') ("release signature state "+$pe)
+        }
+    }
     $path
 }
 function Launch([string]$Path,[switch]$Startup) {

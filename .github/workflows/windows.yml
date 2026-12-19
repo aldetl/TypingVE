@@ -43,7 +43,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: aldetl/InputSim
-          ref: 6de581e105c83bca50c3819a1553f5a4ed4293e7
+          ref: b795dc2402658ca331c8808e3e0bfabab66e6fd3
           path: inputsim
           persist-credentials: false
 
@@ -94,10 +94,10 @@ jobs:
       - name: Provision pinned installer compiler
         run: ./tools/provision_installer_compiler.ps1
 
-      - name: Build and verify unsigned installer candidate
+      - name: Build and verify direct-release candidate
         run: |
-          $output = "target/dist/installer-development/$env:TYPING_ARCHITECTURE"
-          ./tools/package_installer.ps1 -Architecture $env:TYPING_ARCHITECTURE -Development -OutputRoot $output
+          $output = "target/dist/installer-unsigned-release/$env:TYPING_ARCHITECTURE"
+          ./tools/package_installer.ps1 -Architecture $env:TYPING_ARCHITECTURE -UnsignedRelease -OutputRoot $output
           $report = Get-ChildItem -LiteralPath $output -Filter '*setup.manifest.json' -File
           ./tools/validate_installer.ps1 -Report $report.FullName
 
@@ -141,7 +141,7 @@ jobs:
             typing/target/dist/TypingVE-*-win-${{ matrix.architecture }}.zip
             typing/target/dist/TypingVE-*-win-${{ matrix.architecture }}.manifest.json
             typing/target/dist/build-environment.json
-            typing/target/dist/installer-development/**/*.exe
-            typing/target/dist/installer-development/**/*.zip
-            typing/target/dist/installer-development/**/*.manifest.json
-            typing/target/dist/installer-development/**/compiler.log
+            typing/target/dist/installer-unsigned-release/**/*.exe
+            typing/target/dist/installer-unsigned-release/**/*.zip
+            typing/target/dist/installer-unsigned-release/**/*.manifest.json
+            typing/target/dist/installer-unsigned-release/**/compiler.log
