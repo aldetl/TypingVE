@@ -43,7 +43,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: aldetl/InputSim
-          ref: 76158eb38423538e48d43919a71434ce2342bce1
+          ref: 6de581e105c83bca50c3819a1553f5a4ed4293e7
           path: inputsim
           persist-credentials: false
 
@@ -91,6 +91,16 @@ jobs:
       - name: Build and verify portable package
         run: ./tools/package_windows.ps1 -Architecture $env:TYPING_ARCHITECTURE
 
+      - name: Provision pinned installer compiler
+        run: ./tools/provision_installer_compiler.ps1
+
+      - name: Build and verify unsigned installer candidate
+        run: |
+          $output = "target/dist/installer-development/$env:TYPING_ARCHITECTURE"
+          ./tools/package_installer.ps1 -Architecture $env:TYPING_ARCHITECTURE -Development -OutputRoot $output
+          $report = Get-ChildItem -LiteralPath $output -Filter '*setup.manifest.json' -File
+          ./tools/validate_installer.ps1 -Report $report.FullName
+
       - name: Record build inputs
         run: |
           $locator = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
@@ -131,3 +141,7 @@ jobs:
             typing/target/dist/TypingVE-*-win-${{ matrix.architecture }}.zip
             typing/target/dist/TypingVE-*-win-${{ matrix.architecture }}.manifest.json
             typing/target/dist/build-environment.json
+            typing/target/dist/installer-development/**/*.exe
+            typing/target/dist/installer-development/**/*.zip
+            typing/target/dist/installer-development/**/*.manifest.json
+            typing/target/dist/installer-development/**/compiler.log

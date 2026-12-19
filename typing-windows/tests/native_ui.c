@@ -2,10 +2,13 @@
 #define _UNICODE
 #include <windows.h>
 #include <commctrl.h>
+#include <shellapi.h>
 #include <richedit.h>
 #include <stdio.h>
 #include <wchar.h>
 #include <string.h>
+
+#pragma comment(lib,"shell32.lib")
 
 static HWND client;
 static DWORD client_pid;
@@ -37,6 +40,7 @@ static HWND page(const wchar_t *name) {
 }
 static int block_fits(HWND block) {
     RECT area={0};TEXTMETRICW metrics={0};LOGFONTW logical={0};
+    if(GetWindowTextLengthW(block)==0)return 1;
     if(GetObjectW((HFONT)SendMessageW(block,WM_GETFONT,0,0),sizeof(logical),&logical)!=sizeof(logical))return 0;
     HFONT font=CreateFontIndirectW(&logical);if(!font)return 0;
     HDC dc=GetDC(block);HGDIOBJ old=SelectObject(dc,font);
@@ -49,8 +53,34 @@ static int block_fits(HWND block) {
 static int visible(int expected) {
     ULONGLONG until=GetTickCount64()+5000;
     while(GetTickCount64()<until&&WaitForSingleObject(process,0)==WAIT_TIMEOUT) {
-        if(!!IsWindowVisible(client)==expected)return 1;pump(10);
+        if(!!IsWindowVisible(client)==expected&&(!expected||GetForegroundWindow()==client))return 1;pump(10);
     }return 0;
+}
+static int tray_present(void) {
+    NOTIFYICONIDENTIFIER icon={0};RECT bounds={0};
+    icon.cbSize=sizeof(icon);icon.hWnd=client;icon.uID=1;
+    return SUCCEEDED(Shell_NotifyIconGetRect(&icon,&bounds));
+}
+static int wait_tray(int present) {
+    ULONGLONG until=GetTickCount64()+5000;
+    do {if(tray_present()==present)return 1;pump(10);}while(GetTickCount64()<until);
+    return 0;
+}
+static int tray_recreation(void) {
+    NOTIFYICONDATAW icon={0};DWORD_PTR result=0;
+    HWND foreground=GetForegroundWindow();int shown=!!IsWindowVisible(client),enabled=!!IsWindowEnabled(client);
+    wchar_t before[512],after[512];UINT recreated=RegisterWindowMessageW(L"TaskbarCreated");
+    icon.cbSize=sizeof(icon);icon.hWnd=client;icon.uID=1;
+    GetWindowTextW(client,before,ARRAYSIZE(before));
+    if(!recreated||!wait_tray(1)||!Shell_NotifyIconW(NIM_DELETE,&icon)||!wait_tray(0))return 0;
+    /* Reproduce Explorer losing this test application's registration without
+       restarting the user's shell or removing any other application's icon. */
+    if(!SendMessageTimeoutW(client,recreated,0,0,SMTO_ABORTIFHUNG,5000,&result)||!wait_tray(1))return 0;
+    /* A duplicate notification must preserve a single usable registration. */
+    if(!SendMessageTimeoutW(client,recreated,0,0,SMTO_ABORTIFHUNG,5000,&result)||!wait_tray(1))return 0;
+    GetWindowTextW(client,after,ARRAYSIZE(after));
+    return wcscmp(before,after)==0&&shown==!!IsWindowVisible(client)&&enabled==!!IsWindowEnabled(client)&&
+        foreground==GetForegroundWindow()&&WaitForSingleObject(process,0)==WAIT_TIMEOUT;
 }
 static BOOL CALLBACK find_about(HWND window,LPARAM output) {
     DWORD pid=0;wchar_t title[128];GetWindowThreadProcessId(window,&pid);GetWindowTextW(window,title,128);
@@ -211,7 +241,17 @@ int wmain(int argc,wchar_t **argv) {
     CHECK(AreDpiAwarenessContextsEqual(GetWindowDpiAwarenessContext(client),DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2));
     puts("PASS native window uses PerMonitorV2 DPI awareness");fflush(stdout);
     puts(store?"PASS Store explicit visible launch and native window":"PASS UI hidden startup and native window");fflush(stdout);
+    CHECK(tray_recreation());
+    PostMessageW(client,WM_COMMAND,1002,0);CHECK(status(L"Disabled"));CHECK(tray_recreation());
+    PostMessageW(client,WM_POWERBROADCAST,PBT_APMSUSPEND,0);CHECK(status(L"Paused"));CHECK(tray_recreation());
+    PostMessageW(client,WM_POWERBROADCAST,PBT_APMRESUMEAUTOMATIC,0);CHECK(status(L"Disabled"));
+    PostMessageW(client,WM_COMMAND,1001,0);CHECK(status(L"Enabled"));CHECK(tray_recreation());
+    /* Exercise the restored shell callback through the normal double-click action. */
+    PostMessageW(client,WM_APP+3,0,WM_LBUTTONDBLCLK);CHECK(status(L"Disabled"));
+    PostMessageW(client,WM_APP+3,0,WM_LBUTTONDBLCLK);CHECK(status(L"Enabled"));
+    puts("PASS native tray removal/recreation, repeated notifications, enabled/disabled/paused state and callbacks");fflush(stdout);
     CHECK(PostMessageW(client,WM_COMMAND,1004,0));CHECK(visible(1));
+    CHECK(tray_recreation());
     CHECK(GetClientRect(client,&rect));CHECK(rect.right>=300&&rect.bottom>=200);
     CHECK(GetDlgItem(client,2000)!=NULL);CHECK(SendMessageW(GetDlgItem(client,2000),TCM_GETITEMCOUNT,0,0)==4);
     CHECK(FindWindowExW(client,NULL,L"STATIC",NULL)==NULL);
@@ -242,23 +282,12 @@ int wmain(int argc,wchar_t **argv) {
         CHECK(wcscmp(label,L"Start with &Windows")==0);
         CHECK((GetWindowLongW(checkbox,GWL_STYLE)&BS_TYPEMASK)==BS_CHECKBOX);
         CHECK((GetWindowLongW(checkbox,GWL_STYLE)&WS_TABSTOP)!=0);}
-    {HWND settings=page(L"Settings"),explanation=FindWindowExW(settings,NULL,L"EDIT",NULL);
-        HWND error=FindWindowExW(settings,explanation,L"EDIT",NULL);wchar_t content[1024];RECT original,wide,narrow;
-        HWND language_error=GetDlgItem(settings,2022);
-        CHECK(explanation&&error&&language_error&&GetDlgItem(settings,2020));
-        CHECK(FindWindowExW(settings,error,L"EDIT",NULL)==language_error&&FindWindowExW(settings,language_error,L"EDIT",NULL)==NULL);
+    {HWND settings=page(L"Settings"),error=FindWindowExW(settings,NULL,L"EDIT",NULL);
+        CHECK(error&&GetWindowTextLengthW(error)==0);
         CHECK((GetWindowLongW(error,GWL_STYLE)&WS_VISIBLE)==0);
-        CHECK(FindWindowExW(settings,NULL,L"STATIC",NULL)==GetDlgItem(settings,2021));
-        CHECK((GetWindowLongW(GetDlgItem(settings,2020),GWL_STYLE)&(CBS_DROPDOWNLIST|WS_TABSTOP))==(CBS_DROPDOWNLIST|WS_TABSTOP));
-        CHECK(GetWindowTextW(explanation,content,ARRAYSIZE(content))>0);
-        CHECK(wcsstr(content,L"system tray")&&(store?wcsstr(content,L"Windows Settings"):wcsstr(content,L"new location")));
-        CHECK((GetWindowLongW(explanation,GWL_STYLE)&(ES_READONLY|ES_MULTILINE))==(ES_READONLY|ES_MULTILINE));
-        CHECK(GetWindowRect(client,&original)&&GetWindowRect(explanation,&wide)&&block_fits(explanation));
-        CHECK(SetWindowPos(client,NULL,0,0,MulDiv(360,(int)GetDpiForWindow(client),96),original.bottom-original.top,SWP_NOMOVE|SWP_NOZORDER));
-        CHECK(GetWindowRect(explanation,&narrow)&&block_fits(explanation));
-        CHECK(narrow.bottom-narrow.top>wide.bottom-wide.top);
-        CHECK(SetWindowPos(client,NULL,0,0,original.right-original.left,original.bottom-original.top,SWP_NOMOVE|SWP_NOZORDER));
-        CHECK(block_fits(explanation));}
+        CHECK(GetDlgItem(settings,2020)&&GetDlgItem(settings,2022));
+        CHECK(GetDlgItem(settings,2030)&&GetDlgItem(settings,2032)&&GetDlgItem(settings,2035));
+    }
     CHECK(page(L"Hook diagnostics")==NULL);
     CHECK(GetDlgItem(page(L"Event diagnostics"),2005)&&GetDlgItem(page(L"Event diagnostics"),2018));CHECK(GetDlgItem(page(L"Event diagnostics"),2003)==NULL&&GetDlgItem(page(L"Event diagnostics"),2004)==NULL&&GetDlgItem(page(L"Event diagnostics"),2006)==NULL);CHECK(FindWindowExW(page(L"Event diagnostics"),NULL,L"SysListView32",NULL)!=NULL);
     CHECK(FindWindowExW(page(L"Help"),NULL,L"SysListView32",NULL)==NULL);
@@ -299,6 +328,8 @@ int wmain(int argc,wchar_t **argv) {
         CHECK(GetForegroundWindow()==client);}
     PostMessageW(open_guide,BM_CLICK,0,0);dialog=wait_guide();CHECK(dialog!=NULL);
     CHECK(GetWindow(dialog,GW_OWNER)==client&&!IsWindowEnabled(client));
+    CHECK(tray_recreation());CHECK(IsWindow(dialog)&&!IsWindowEnabled(client));
+    puts("PASS tray recreation preserves shown window, modal interaction and foreground focus");fflush(stdout);
     CHECK((GetWindowLongW(dialog,GWL_STYLE)&WS_THICKFRAME)!=0);
     guide=GetDlgItem(dialog,2011);CHECK(guide&&GetDlgItem(dialog,2));
     CHECK((GetWindowLongW(guide,GWL_STYLE)&ES_READONLY)!=0);
@@ -407,6 +438,7 @@ int wmain(int argc,wchar_t **argv) {
 cleanup:
     if(dialog)PostMessageW(dialog,WM_CLOSE,0,0);
     if(client&&process&&WaitForSingleObject(process,0)==WAIT_TIMEOUT){PostMessageW(client,WM_COMMAND,1003,0);WaitForSingleObject(process,5000);}
+    if(client&&!wait_tray(0)){fputs("FAIL tray registration remains after Exit\n",stderr);failures++;}
     if(process){GetExitCodeProcess(process,&exit_code);CloseHandle(process);}
     if(started.hThread)CloseHandle(started.hThread);
     if(exit_code!=0){fwprintf(stderr,L"Client exit code: 0x%08lx\n",exit_code);failures++;}

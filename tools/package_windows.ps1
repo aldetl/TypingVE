@@ -1,5 +1,6 @@
 param([string]$InputSimManifest = '../inputsim/Cargo.toml',
-    [ValidateSet('x64','x86')][string]$Architecture = 'x64')
+    [ValidateSet('x64','x86')][string]$Architecture = 'x64',
+    [string]$OutputRoot = 'target/dist')
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'windows_package_common.ps1')
@@ -21,7 +22,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Cannot read InputSim package metadata' }
     $inputSimVersion = ($inputSimMetadata.packages | Where-Object name -eq 'inputsim').version
     if (-not $inputSimVersion) { throw 'InputSim package version is missing' }
-    $dist = Join-Path $projectRoot 'target/dist'
+    $dist = [IO.Path]::GetFullPath($(if ([IO.Path]::IsPathRooted($OutputRoot)) { $OutputRoot } else { Join-Path $projectRoot $OutputRoot }))
+    if (-not $dist.StartsWith($projectRoot.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { throw 'Portable output must remain inside the project.' }
     New-Item -ItemType Directory -Force -Path $dist | Out-Null
     $stage = Join-Path $dist ("stage-" + [guid]::NewGuid().ToString('N'))
     $packageName = "TypingVE-$version-win-$Architecture"
@@ -101,7 +103,8 @@ be dropped while busy or at exit. Event diagnostics shows keyboard events in a
 table that fills the available space.
 
 This build contains Rust shared host logic, native Win32 controls, and InputSim.
-There is no Slint, webview, managed runtime, installer, or updater. The app and
+This ZIP needs no installer or separately installed framework. Setup packages
+are provided separately; updates remain manual. The app and
 enabled tray use the square-eye pixel mole; disabled uses the narrow-eye mole.
 Command mode uses the same enabled mole lowered slightly, preserving its stepped
 bottom edge and thin slate-gray outline. Default mappings retain Aldetl's resources.
@@ -131,6 +134,7 @@ component license files and Rust notices are under licenses.
     $report = [ordered]@{
         version = $version; target = $triple; builtUtc = [DateTime]::UtcNow.ToString('o')
         rust = $(if ($legacy) { rustup run nightly-2026-04-15 rustc --version } else { rustc --version }); crt = 'static'; imports = $dependencies
+        msvcToolset = $runtime.MsvcToolset; windowsSdk = $runtime.SdkBin; inspectionTool = $runtime.InspectionTool
         archive = $zip; archiveBytes = (Get-Item -LiteralPath $zip).Length
         archiveSha256 = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
         unpackedBytes = ($inventory | ForEach-Object { $_.bytes } | Measure-Object -Sum).Sum

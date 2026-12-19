@@ -7,3 +7,9 @@ license-file = "../LICENSE"
 
 [dependencies]
 typing-core = { path = "../typing-core" }
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = "=1.0.145"
+
+[dev-dependencies]
+syn = { version = "=2.0.119", features = ["full", "visit"] }
+proc-macro2 = { version = "=1.0.107", features = ["span-locations"] }

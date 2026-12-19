@@ -116,11 +116,15 @@ impl CoreError {
 pub struct Execution {
     action: Action,
     identity: Arc<()>,
-    movement: Option<(Chord, u32)>,
+    movement: Option<(Chord, u32, Option<crate::Navigation>)>,
+    navigation: Option<crate::NavigationAction>,
     exit_after_output: bool,
 }
 
 impl Execution {
+    pub fn navigation(&self) -> Option<crate::NavigationAction> {
+        self.navigation
+    }
     pub fn action(&self) -> &Action {
         &self.action
     }
@@ -136,7 +140,7 @@ pub struct Core {
     counts: [u32; 4],
     pending_step: Option<u32>,
     selection: bool,
-    history: Vec<(Chord, u32)>,
+    history: Vec<(Chord, u32, Option<crate::Navigation>)>,
     active: Option<Arc<()>>,
 }
 
@@ -161,6 +165,15 @@ impl Core {
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+    /// Changes inactivity policy without resetting the current input session.
+    pub fn set_auto_exit(&mut self, enabled: bool, seconds: i32) {
+        self.config.auto_exit = enabled;
+        self.config.auto_exit_seconds = seconds;
+    }
+    /// Updates the application shortcut without resetting the input session.
+    pub fn set_global_hotkey(&mut self, chord: Option<Chord>) {
+        self.config.global_hotkey = chord;
     }
     pub fn command_mode(&self) -> bool {
         self.command_mode
@@ -238,6 +251,18 @@ impl Core {
         }
     }
 
+    /// Observational deadline in the same elapsed-time domain as `input`.
+    pub fn inactivity_deadline(&self) -> Option<Duration> {
+        if !self.enabled || !self.command_mode || !self.config.auto_exit {
+            return None;
+        }
+        Some(if self.config.auto_exit_seconds < 0 {
+            Duration::ZERO
+        } else {
+            self.activity + Duration::from_secs(self.config.auto_exit_seconds as u64 + 1)
+        })
+    }
+
     pub fn check_inactivity(&mut self, now: Duration) -> Option<Request> {
         if !self.enabled || !self.command_mode || !self.config.auto_exit {
             return None;
@@ -267,7 +292,16 @@ impl Core {
         }
         let mut movement = None;
         let mut exit_after_output = false;
-        let action = match request.command {
+        let mut navigation = None;
+        let (command, intent) = match request.command {
+            Command::Navigate(action) => (
+                Command::Movement(action.movement.windows_chord()),
+                Some(action),
+            ),
+            command => (command, None),
+        };
+        let action = match command {
+            Command::Navigate(_) => unreachable!("navigation normalized above"),
             Command::ModeKey => Action::None,
             Command::Keys(chord) => key_action(chord, 1),
             Command::Step(step) => {
@@ -289,9 +323,14 @@ impl Core {
                 }
                 let count = group.map_or(1, |index| self.counts[index]);
                 if group.is_some() {
-                    movement = Some((chord, count));
+                    movement = Some((chord, count, intent.map(|n| n.movement)));
                 }
-                let modifiers = if self.selection {
+                let selecting = self.selection || intent.is_some_and(|n| n.select);
+                navigation = intent.map(|n| crate::NavigationAction {
+                    movement: n.movement,
+                    select: selecting,
+                });
+                let modifiers = if selecting {
                     chord.modifiers.with(Modifiers::SHIFT)
                 } else {
                     chord.modifiers
@@ -299,7 +338,13 @@ impl Core {
                 key_action(Chord { modifiers, ..chord }, count)
             }
             Command::Undo => match self.history.pop() {
-                Some((chord, count)) => key_action(opposite(chord), count),
+                Some((chord, count, intent)) => {
+                    navigation = intent.map(|movement| crate::NavigationAction {
+                        movement: movement.opposite(),
+                        select: false,
+                    });
+                    key_action(opposite(chord), count)
+                }
                 None => Action::None,
             },
             Command::Date => Action::Text(format!(
@@ -331,6 +376,7 @@ impl Core {
             action,
             identity,
             movement,
+            navigation,
             exit_after_output,
         })
     }

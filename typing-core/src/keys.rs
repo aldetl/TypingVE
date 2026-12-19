@@ -27,12 +27,15 @@ impl Key {
     pub const LEFT_ALT: Self = Self(164);
     pub const RIGHT_ALT: Self = Self(165);
 
+    pub const LEFT_COMMAND: Self = Self(256);
+    pub const RIGHT_COMMAND: Self = Self(257);
+
     pub fn code(self) -> u16 {
         self.0
     }
 
     pub fn from_code(code: u16) -> Option<Self> {
-        (code <= 254).then_some(Self(code))
+        (code <= 254 || matches!(code, 256 | 257)).then_some(Self(code))
     }
 }
 
@@ -104,6 +107,10 @@ impl FromStr for Key {
             return Ok(Self(111 + number));
         }
         let code = match name {
+            "LCommand" => 256,
+            "RCommand" => 257,
+            "LOption" => 164,
+            "ROption" => 165,
             "None" => 0,
             "LButton" => 1,
             "RButton" => 2,
@@ -228,6 +235,10 @@ impl Modifiers {
     pub const LEFT_SHIFT: Self = Self(1 << 8);
     pub const RIGHT_SHIFT: Self = Self(1 << 9);
 
+    pub const COMMAND: Self = Self(1 << 10);
+    pub const LEFT_COMMAND: Self = Self(1 << 11);
+    pub const RIGHT_COMMAND: Self = Self(1 << 12);
+
     pub fn contains(self, flag: Self) -> bool {
         self.0 & flag.0 == flag.0
     }
@@ -238,6 +249,8 @@ impl Modifiers {
 
     pub(crate) fn for_key(key: Key) -> Self {
         match key {
+            Key::LEFT_COMMAND => Self::LEFT_COMMAND,
+            Key::RIGHT_COMMAND => Self::RIGHT_COMMAND,
             Key::CAPS_LOCK => Self::CAPS_LOCK,
             Key::LEFT_ALT => Self::LEFT_ALT,
             Key::RIGHT_ALT => Self::RIGHT_ALT,
@@ -268,7 +281,13 @@ impl Chord {
     pub fn output_keys(self) -> Result<Vec<Key>, KeyParseError> {
         if self.key == Key::NONE
             && self.modifiers != Modifiers::default()
-            && ![Modifiers::CONTROL, Modifiers::ALT, Modifiers::SHIFT].contains(&self.modifiers)
+            && ![
+                Modifiers::CONTROL,
+                Modifiers::ALT,
+                Modifiers::SHIFT,
+                Modifiers::COMMAND,
+            ]
+            .contains(&self.modifiers)
         {
             return Err(KeyParseError("output shortcut requires a final key".into()));
         }
@@ -289,6 +308,14 @@ impl Chord {
                 Key::LEFT_ALT,
                 Key::RIGHT_ALT,
                 Key::LEFT_ALT,
+            ),
+            (
+                Modifiers::COMMAND,
+                Modifiers::LEFT_COMMAND,
+                Modifiers::RIGHT_COMMAND,
+                Key::LEFT_COMMAND,
+                Key::RIGHT_COMMAND,
+                Key::LEFT_COMMAND,
             ),
             (
                 Modifiers::SHIFT,
@@ -328,7 +355,8 @@ impl FromStr for Chord {
             let generic = match *name {
                 "Shift" => Some(Modifiers::SHIFT),
                 "Control" => Some(Modifiers::CONTROL),
-                "Alt" => Some(Modifiers::ALT),
+                "Alt" | "Option" => Some(Modifiers::ALT),
+                "Command" => Some(Modifiers::COMMAND),
                 _ => None,
             };
             chord.key = Key::NONE;
@@ -351,6 +379,8 @@ impl FromStr for Chord {
 impl fmt::Display for Key {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let name = match self.0 {
+            256 => "LCommand",
+            257 => "RCommand",
             0 => "None",
             8 => "Back",
             9 => "Tab",
@@ -401,6 +431,9 @@ impl fmt::Display for Chord {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut names = Vec::new();
         for (flag, name) in [
+            (Modifiers::COMMAND, "Command"),
+            (Modifiers::LEFT_COMMAND, "LCommand"),
+            (Modifiers::RIGHT_COMMAND, "RCommand"),
             (Modifiers::CONTROL, "Control"),
             (Modifiers::ALT, "Alt"),
             (Modifiers::SHIFT, "Shift"),

@@ -52,6 +52,7 @@ static int state(HWND list,int index,UINT value,UINT mask) {
     VirtualFreeEx(process,remote,0,MEM_RELEASE);return ok;
 }
 static int block_fits(HWND block) {
+    if(GetWindowTextLengthW(block)==0)return 1;
     RECT area={0};TEXTMETRICW metrics={0};
     HDC dc=GetDC(block);HGDIOBJ old=SelectObject(dc,(HFONT)SendMessageW(block,WM_GETFONT,0,0));
     int ok=GetTextMetricsW(dc,&metrics);SelectObject(dc,old);ReleaseDC(block,dc);

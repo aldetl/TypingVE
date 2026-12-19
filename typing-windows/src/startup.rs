@@ -20,7 +20,7 @@ fn error(operation: &(impl typing_core::MessageValue + ?Sized), code: u32) -> Me
     )
 }
 
-fn command(executable: &Path) -> Result<Vec<u16>, Message> {
+fn command_for(executable: &Path, installed: bool) -> Result<Vec<u16>, Message> {
     let path: Vec<_> = executable.as_os_str().encode_wide().collect();
     if !executable.is_absolute() || path.iter().any(|&c| c == 0 || c == b'"' as u16) {
         return Err(msg!(
@@ -28,7 +28,8 @@ fn command(executable: &Path) -> Result<Vec<u16>, Message> {
             "Startup requires an absolute executable path without quotes or NUL characters."
         ));
     }
-    if path.len() + 2 > MAX_COMMAND {
+    let suffix = if installed { " --startup" } else { "" };
+    if path.len() + 2 + suffix.encode_utf16().count() > MAX_COMMAND {
         return Err(msg!(
             "startup.the_executable_path_is_too_long",
             "The executable path is too long for Windows startup. Move TypingVE to a shorter folder path and try again."
@@ -36,7 +37,9 @@ fn command(executable: &Path) -> Result<Vec<u16>, Message> {
     }
     Ok(std::iter::once(b'"' as u16)
         .chain(path)
-        .chain([b'"' as u16, 0])
+        .chain([b'"' as u16])
+        .chain(suffix.encode_utf16())
+        .chain([0])
         .collect())
 }
 
@@ -51,9 +54,18 @@ impl Drop for Key {
 // Tests use the same adapter with a disposable subkey, never the actual Run key.
 struct Registration<'a> {
     subkey: &'a str,
+    installed: bool,
 }
 
 impl Registration<'_> {
+    fn value_name(&self) -> &str {
+        if self.installed {
+            "TypingVEInstalled"
+        } else {
+            VALUE_NAME
+        }
+    }
+
     fn open(&self, access: u32, create: bool) -> Result<Option<Key>, Message> {
         let mut key = 0;
         let name = wide(self.subkey);
@@ -95,7 +107,7 @@ impl Registration<'_> {
 
     fn matches(&self, executable: &Path) -> Result<bool, Message> {
         // An overlong current location cannot match a valid Run command.
-        let expected = command(executable);
+        let expected = command_for(executable, self.installed);
         let Some(key) = self.open(KEY_QUERY_VALUE, false)? else {
             return Ok(false);
         };
@@ -105,7 +117,7 @@ impl Registration<'_> {
         let code = unsafe {
             RegQueryValueExW(
                 key.0,
-                wide(VALUE_NAME).as_ptr(),
+                wide(self.value_name()).as_ptr(),
                 std::ptr::null(),
                 &mut kind,
                 data.as_mut_ptr().cast(),
@@ -130,12 +142,12 @@ impl Registration<'_> {
     }
 
     fn enable(&self, executable: &Path) -> Result<(), Message> {
-        let command = command(executable)?;
+        let command = command_for(executable, self.installed)?;
         let key = self.open(KEY_SET_VALUE, true)?.unwrap();
         let code = unsafe {
             RegSetValueExW(
                 key.0,
-                wide(VALUE_NAME).as_ptr(),
+                wide(self.value_name()).as_ptr(),
                 0,
                 REG_SZ,
                 command.as_ptr().cast(),
@@ -156,10 +168,16 @@ impl Registration<'_> {
     }
 
     fn disable(&self) -> Result<(), Message> {
+        if self.installed {
+            let executable = std::env::current_exe().map_err(|e| Message::from(e.to_string()))?;
+            if !self.matches(&executable)? {
+                return Ok(());
+            }
+        }
         let Some(key) = self.open(KEY_SET_VALUE, false)? else {
             return Ok(());
         };
-        let code = unsafe { RegDeleteValueW(key.0, wide(VALUE_NAME).as_ptr()) };
+        let code = unsafe { RegDeleteValueW(key.0, wide(self.value_name()).as_ptr()) };
         if matches!(code, ERROR_SUCCESS | ERROR_FILE_NOT_FOUND) {
             Ok(())
         } else {
@@ -177,11 +195,18 @@ impl Registration<'_> {
 pub fn is_registered() -> Result<bool, Message> {
     let executable = std::env::current_exe()
         .map_err(|e| msg!("startup.locate_typing", "Locate TypingVE: {e}", e = e))?;
-    Registration { subkey: RUN_KEY }.matches(&executable)
+    Registration {
+        subkey: RUN_KEY,
+        installed: super::distribution::installed(),
+    }
+    .matches(&executable)
 }
 
 pub fn set_enabled(enabled: bool) -> Result<(), Message> {
-    let registration = Registration { subkey: RUN_KEY };
+    let registration = Registration {
+        subkey: RUN_KEY,
+        installed: super::distribution::installed(),
+    };
     if enabled {
         let executable = std::env::current_exe()
             .map_err(|e| msg!("startup.locate_typing", "Locate TypingVE: {e}", e = e))?;
@@ -213,7 +238,10 @@ mod tests {
         }
 
         fn registration(&self) -> Registration<'_> {
-            Registration { subkey: &self.0 }
+            Registration {
+                subkey: &self.0,
+                installed: false,
+            }
         }
     }
 
@@ -347,6 +375,7 @@ mod tests {
         // Exercise Win32 error propagation with an invalid registry subkey.
         let invalid = Registration {
             subkey: "\\invalid",
+            installed: false,
         };
         assert!(invalid.enable(valid).is_err());
         assert!(invalid.matches(valid).is_err());
@@ -357,9 +386,33 @@ mod tests {
     fn command_length_limit_counts_quotes_and_preserves_exact_boundary() {
         let at_limit = format!("C:\\{}", "a".repeat(MAX_COMMAND - 5));
         assert_eq!(
-            command(Path::new(&at_limit)).unwrap().len(),
+            command_for(Path::new(&at_limit), false).unwrap().len(),
             MAX_COMMAND + 1
         );
-        assert!(command(Path::new(&(at_limit + "a"))).is_err());
+        assert!(command_for(Path::new(&(at_limit + "a")), false).is_err());
+    }
+
+    #[test]
+    fn installed_startup_has_separate_ownership_argument_and_length_bound() {
+        let fixture = Fixture::new();
+        let portable = fixture.registration();
+        let installed = Registration {
+            subkey: &fixture.0,
+            installed: true,
+        };
+        let executable = std::env::current_exe().unwrap();
+        portable.enable(&executable).unwrap();
+        installed.enable(&executable).unwrap();
+        assert!(portable.matches(&executable).unwrap());
+        assert!(installed.matches(&executable).unwrap());
+        let command = command_for(&executable, true).unwrap();
+        assert!(String::from_utf16_lossy(&command[..command.len() - 1]).ends_with("\" --startup"));
+        installed.disable().unwrap();
+        assert!(!installed.matches(&executable).unwrap());
+        assert!(portable.matches(&executable).unwrap());
+        let long = format!("C:\\{}", "a".repeat(MAX_COMMAND - 5));
+        assert!(command_for(Path::new(&long), false).is_ok());
+        assert!(command_for(Path::new(&long), true).is_err());
+        portable.disable().unwrap();
     }
 }

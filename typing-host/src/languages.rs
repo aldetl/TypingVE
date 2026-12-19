@@ -234,11 +234,15 @@ pub struct Snapshot {
 }
 impl Snapshot {
     pub fn english(revision: u64) -> Self {
+        Self::english_with_guide(revision, ENGLISH_GUIDE)
+    }
+    /// Native hosts can embed their own guide without changing shared message fallback.
+    pub fn english_with_guide(revision: u64, guide: &str) -> Self {
         Self {
             id: "en".into(),
             name: "English".into(),
             revision,
-            guide: ENGLISH_GUIDE.into(),
+            guide: guide.into(),
             strings: english().strings.clone(),
         }
     }
@@ -366,6 +370,10 @@ pub fn discover(directory: &Path) -> Catalog {
 }
 
 pub trait Platform {
+    /// Existing adapters retain the Windows guide; other hosts supply embedded native content.
+    fn english_guide(&self) -> &str {
+        ENGLISH_GUIDE
+    }
     fn language_directory(&self) -> &Path;
     fn preferred_languages(&self) -> Vec<String>;
     fn read_selection(&self) -> Result<Option<String>, Message>;
@@ -381,14 +389,16 @@ pub struct Service {
     pub snapshot: Arc<Snapshot>,
     pub catalog: Catalog,
     pub notice: Option<Message>,
+    english_guide: String,
 }
 impl Service {
     pub fn initialize(platform: &impl Platform) -> Self {
         let mut service = Self {
             requested: "system".into(),
-            snapshot: Arc::new(Snapshot::english(0)),
+            snapshot: Arc::new(Snapshot::english_with_guide(0, platform.english_guide())),
             catalog: discover(platform.language_directory()),
             notice: None,
+            english_guide: platform.english_guide().into(),
         };
         match platform.read_selection() {
             Ok(Some(value)) => {
@@ -437,7 +447,8 @@ impl Service {
                     id = selection
                 )
             })?;
-        let mut snapshot = Snapshot::english(self.snapshot.revision + 1);
+        let mut snapshot =
+            Snapshot::english_with_guide(self.snapshot.revision + 1, &self.english_guide);
         if let Some(path) = &choice.path {
             let loaded = (|| {
                 let profile = read_profile(path)?;
@@ -450,7 +461,9 @@ impl Service {
                             msg!("language.control", "Control characters are not allowed"),
                         ));
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => ENGLISH_GUIDE.into(),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        self.english_guide.clone()
+                    }
                     Err(e) => return Err(file_error(&guide, e.to_string().into())),
                 };
                 Ok((profile, guide))
@@ -494,7 +507,9 @@ impl Service {
                     break;
                 }
             }
-            selected.unwrap_or_else(|| Snapshot::english(self.snapshot.revision + 1))
+            selected.unwrap_or_else(|| {
+                Snapshot::english_with_guide(self.snapshot.revision + 1, &self.english_guide)
+            })
         } else {
             self.load(requested)?
         };
@@ -593,6 +608,103 @@ mod tests {
                 Ok(())
             }
         }
+    }
+    #[test]
+    fn platform_guide_covers_every_english_fallback_without_changing_windows_default() {
+        struct Native(Fake);
+        impl Platform for Native {
+            fn english_guide(&self) -> &str {
+                "# Native Mac guide\nLeft Option"
+            }
+            fn language_directory(&self) -> &Path {
+                self.0.language_directory()
+            }
+            fn preferred_languages(&self) -> Vec<String> {
+                self.0.preferred_languages()
+            }
+            fn read_selection(&self) -> Result<Option<String>, Message> {
+                self.0.read_selection()
+            }
+            fn write_selection(&self, id: &str) -> Result<(), Message> {
+                self.0.write_selection(id)
+            }
+        }
+        let windows = Fake::new(&["unmatched"]);
+        assert_eq!(Service::initialize(&windows).snapshot.guide, ENGLISH_GUIDE);
+        assert_eq!(Snapshot::english(3).guide, ENGLISH_GUIDE);
+        let mut native = Native(Fake::new(&["unmatched"]));
+        let fallback = native.english_guide().to_owned();
+        let mut service = Service::initialize(&native);
+        assert_eq!(
+            service.snapshot.guide, fallback,
+            "unmatched system preference"
+        );
+        *native.0.saved.borrow_mut() = Some("missing".into());
+        service = Service::initialize(&native);
+        assert!(service.notice.is_some());
+        assert_eq!(
+            service.snapshot.guide, fallback,
+            "unavailable saved language"
+        );
+        native.0.fail_read = true;
+        assert_eq!(
+            Service::initialize(&native).snapshot.guide,
+            fallback,
+            "preference read failure"
+        );
+        native.0.fail_read = false;
+        *native.0.saved.borrow_mut() = Some("bad/preference".into());
+        assert_eq!(
+            Service::initialize(&native).snapshot.guide,
+            fallback,
+            "invalid preference"
+        );
+        native.0.chinese();
+        service.rescan(&native);
+        assert_eq!(
+            service.prepare("zh-CN", &native).unwrap().snapshot.guide,
+            fallback,
+            "missing translated companion"
+        );
+        let chinese = native.0.root.join("zh-CN.md");
+        fs::write(&chinese, "# 本机指南").unwrap();
+        let prepared = service.prepare("zh-CN", &native).unwrap();
+        assert_eq!(prepared.snapshot.guide, "# 本机指南");
+        service.commit(prepared, &native).unwrap();
+        let revision = service.snapshot.revision;
+        for bytes in [vec![0xff], b"invalid\0guide".to_vec()] {
+            fs::write(&chinese, bytes).unwrap();
+            assert!(service.prepare("zh-CN", &native).is_err());
+            assert_eq!(service.snapshot.revision, revision);
+            assert_eq!(service.requested, "zh-CN");
+        }
+        let english_path = native.0.root.join("en.ini");
+        fs::write(
+            &english_path,
+            include_str!("../../resources/languages/en.ini"),
+        )
+        .unwrap();
+        fs::write(native.0.root.join("en.md"), [0xff]).unwrap();
+        service.rescan(&native);
+        assert_eq!(
+            service.prepare("en", &native).unwrap().snapshot.guide,
+            fallback,
+            "invalid English companion"
+        );
+        fs::write(&english_path, "broken profile").unwrap();
+        service.rescan(&native);
+        assert_eq!(
+            service.prepare("en", &native).unwrap().snapshot.guide,
+            fallback,
+            "invalid English profile"
+        );
+        fs::remove_file(&english_path).unwrap();
+        service.rescan(&native);
+        assert_eq!(
+            service.prepare("en", &native).unwrap().snapshot.guide,
+            fallback,
+            "embedded explicit English"
+        );
     }
     fn profile(strings: &str) -> String {
         format!("[language]\nversion=1\nid=zh-CN\nname=简体中文\n[strings]\n{strings}\n")
@@ -801,14 +913,83 @@ mod tests {
         );
         assert!(!catalog.diagnostics.is_empty());
         assert_eq!(discover(&adapter.root.join("absent")).choices[0].id, "en");
-        // Windows aliases case variants to one file; distinct-file ambiguity
-        // can be exercised on case-sensitive filesystems with this same test.
-        #[cfg(not(target_os = "windows"))]
+        // Case sensitivity belongs to the filesystem, not the OS. In particular,
+        // the usual macOS volume aliases these names just like Windows does.
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(adapter.root.join("ZH-cn.ini"))
         {
-            fs::write(adapter.root.join("ZH-cn.ini"), profile("")).unwrap();
-            assert_eq!(discover(&adapter.root).choices.len(), 1);
+            Ok(mut file) => {
+                use std::io::Write;
+                file.write_all(profile("").as_bytes()).unwrap();
+                assert_eq!(discover(&adapter.root).choices.len(), 1);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                assert_eq!(discover(&adapter.root).choices.len(), 2);
+            }
+            Err(error) => panic!("could not create case-variant language fixture: {error}"),
         }
     }
+    fn production_source(source: String) -> String {
+        use syn::{spanned::Spanned, visit::Visit};
+        fn test_only(attributes: &[syn::Attribute]) -> bool {
+            attributes.iter().any(|attribute| {
+                attribute.path().is_ident("cfg")
+                    && attribute
+                        .meta
+                        .require_list()
+                        .is_ok_and(|list| list.tokens.to_string() == "test")
+            })
+        }
+        #[derive(Default)]
+        struct Tests(Vec<std::ops::Range<usize>>);
+        impl<'ast> Visit<'ast> for Tests {
+            fn visit_item(&mut self, item: &'ast syn::Item) {
+                let attributes = match item {
+                    syn::Item::Fn(item) => &item.attrs,
+                    syn::Item::Mod(item) => &item.attrs,
+                    syn::Item::Impl(item) => &item.attrs,
+                    syn::Item::Const(item) => &item.attrs,
+                    syn::Item::Static(item) => &item.attrs,
+                    _ => return syn::visit::visit_item(self, item),
+                };
+                if test_only(attributes) {
+                    self.0.push(item.span().byte_range());
+                } else {
+                    syn::visit::visit_item(self, item);
+                }
+            }
+            fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
+                if test_only(&item.attrs) {
+                    self.0.push(item.span().byte_range());
+                } else {
+                    syn::visit::visit_impl_item_fn(self, item);
+                }
+            }
+        }
+        let mut tests = Tests::default();
+        tests.visit_file(&syn::parse_file(&source).unwrap());
+        let mut bytes = source.into_bytes();
+        for range in tests.0 {
+            for byte in &mut bytes[range] {
+                if !matches!(*byte, b'\r' | b'\n') {
+                    *byte = b' ';
+                }
+            }
+        }
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn source_scan_excludes_test_items_without_losing_later_production() {
+        let source = "fn before() {}\n#[cfg(test)] fn fixture() { let _ = \"test text { }\"; }\nfn after() {}";
+        let production = production_source(source.into());
+        assert!(production.contains("fn before()"));
+        assert!(production.contains("fn after()"));
+        assert!(!production.contains("fixture"));
+    }
+
     fn rust_string(source: &str, offset: &mut usize) -> String {
         while source.as_bytes()[*offset].is_ascii_whitespace() || source.as_bytes()[*offset] == b','
         {
@@ -851,15 +1032,25 @@ mod tests {
         assert_eq!(chinese.strings.len(), english().strings.len());
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let mut referenced = BTreeSet::new();
-        for directory in ["typing-core/src", "typing-host/src", "typing-windows/src"] {
+        for directory in [
+            "typing-core/src",
+            "typing-host/src",
+            "typing-windows/src",
+            "typing-macos/src",
+        ] {
             for entry in fs::read_dir(root.join(directory)).unwrap() {
                 let path = entry.unwrap().path();
-                if path.extension().is_none_or(|e| e != "rs") {
+                // Syncthing preserves conflicting copies, but Rust does not compile them.
+                if path.extension().is_none_or(|e| e != "rs")
+                    || path.file_name().is_some_and(|name| {
+                        let name = name.to_string_lossy();
+                        name.contains(".sync-conflict-") || name.ends_with("_tests.rs")
+                    })
+                {
                     continue;
                 }
-                let source = fs::read_to_string(&path).unwrap();
-                let source = source.split("#[cfg(test)]\nmod tests").next().unwrap();
-                let source = source.split("#[cfg(test)]\r\nmod tests").next().unwrap();
+                let source = production_source(fs::read_to_string(&path).unwrap());
+                let source = source.as_str();
                 let mut cursor = 0;
                 while let Some(start) = source[cursor..].find("msg!(") {
                     let mut offset = cursor + start + 5;
@@ -877,10 +1068,14 @@ mod tests {
                 }
             }
         }
-        assert_eq!(
-            referenced.len(),
-            english().strings.len(),
-            "stale/unreferenced English messages"
+        let stale: Vec<_> = english()
+            .strings
+            .keys()
+            .filter(|id| !referenced.contains(*id))
+            .collect();
+        assert!(
+            stale.is_empty(),
+            "stale/unreferenced English messages: {stale:?}"
         );
         assert_eq!(
             crate::help::introduction_message().to_string(),

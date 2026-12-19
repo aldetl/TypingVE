@@ -1235,7 +1235,7 @@ impl Recorder {
                     .join("+");
                 // Only modifiers may precede the final key. The legacy parser
                 // otherwise accepts multiple ordinary keys and drops the earlier one.
-                let modifiers = [20, 160, 161, 162, 163, 164, 165];
+                let modifiers = [20, 160, 161, 162, 163, 164, 165, 256, 257];
                 if self.order[..self.order.len() - 1]
                     .iter()
                     .any(|key| !modifiers.contains(&key.code()))
@@ -1905,6 +1905,17 @@ mod tests {
         recorder.input("J".parse().unwrap(), false);
         recorder.input("K".parse().unwrap(), false);
         assert!(recorder.error.is_some());
+        for modifier in [Key::LEFT_COMMAND, Key::RIGHT_COMMAND] {
+            recorder.input(modifier, true);
+            recorder.input("C".parse().unwrap(), true);
+            recorder.input("C".parse().unwrap(), false);
+            assert!(recorder.chord.is_none());
+            recorder.input(modifier, false);
+            assert_eq!(
+                recorder.chord.as_ref().unwrap().parse::<Chord>().unwrap(),
+                format!("{modifier}+C").parse::<Chord>().unwrap()
+            );
+        }
     }
     #[test]
     fn editor_observation_cancels_mode_gestures_without_admitting_commands() {

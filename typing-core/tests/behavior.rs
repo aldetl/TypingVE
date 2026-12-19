@@ -389,6 +389,46 @@ fn whole_second_timeout_and_binding_group_refresh_are_preserved() {
 }
 
 #[test]
+fn live_inactivity_policy_preserves_queued_movement_counts_selection_and_mode_keys() {
+    let mut host = Host::new(CONFIG);
+    host.tap("CapsLock");
+    host.tap("A");
+    host.run();
+    host.tap("V");
+    host.run();
+    host.tap("J");
+    host.core
+        .set_global_hotkey(Some("Control+Q".parse().unwrap()));
+    assert_eq!(
+        host.core.config().global_hotkey,
+        Some("Control+Q".parse().unwrap())
+    );
+    host.core.set_auto_exit(false, 1);
+    host.timeout(100);
+    assert!(host.core.command_mode());
+    assert!(host.core.selection());
+    assert_eq!(host.queue.len(), 1);
+    assert_eq!(host.run(), expected_keys(&["RShiftKey", "Left"], 10));
+    host.core.set_auto_exit(true, 200);
+    host.timeout(100);
+    assert!(host.queue.is_empty());
+    host.core.set_auto_exit(true, 1);
+    host.timeout(102);
+    assert_eq!(
+        host.queue.len(),
+        1,
+        "policy changes preserve the activity timestamp"
+    );
+    host.run();
+    assert!(!host.core.command_mode());
+    host.tap("LMenu");
+    assert!(host.core.command_mode(), "Left Option remains a mode key");
+    host.tap("LMenu");
+    host.tap("CapsLock");
+    assert!(host.core.command_mode(), "Caps Lock remains a mode key");
+}
+
+#[test]
 fn failed_and_cancelled_movements_do_not_enter_history() {
     for outcome in [Outcome::Failed, Outcome::Cancelled] {
         let mut host = Host::new(CONFIG);
@@ -579,4 +619,56 @@ fn word_and_page_pairs_retain_independent_counts() {
     assert_eq!(host.run(), expected_keys(&["PageDown"], 1));
     host.tap("V");
     assert_eq!(host.run(), expected_keys(&["PageUp"], 1));
+}
+
+#[test]
+fn inactivity_deadline_is_observational_and_preserves_strict_boundaries() {
+    let mut host = Host::new(CONFIG);
+    assert_eq!(host.core.inactivity_deadline(), None);
+    host.now = Duration::from_millis(1500);
+    host.tap("CapsLock");
+    assert_eq!(
+        host.core.inactivity_deadline(),
+        Some(Duration::from_millis(4500))
+    );
+    assert_eq!(
+        host.core.inactivity_deadline(),
+        Some(Duration::from_millis(4500))
+    );
+    assert!(
+        host.core
+            .check_inactivity(Duration::from_millis(4499))
+            .is_none()
+    );
+    let exit = host
+        .core
+        .check_inactivity(Duration::from_millis(4500))
+        .unwrap();
+    assert_eq!(exit.command(), &Command::Exit);
+    host.queue.push_back(exit);
+    host.now = Duration::from_secs(5);
+    host.tap("CapsLock");
+    host.tap("CapsLock");
+    host.run();
+    assert!(
+        !host.core.command_mode(),
+        "queued expiry survives later mode re-entry"
+    );
+    assert_eq!(host.core.inactivity_deadline(), None);
+    host.tap("CapsLock");
+    host.core.set_auto_exit(true, 0);
+    let due = host.core.inactivity_deadline().unwrap();
+    assert!(
+        host.core
+            .check_inactivity(due - Duration::from_nanos(1))
+            .is_none()
+    );
+    assert!(host.core.check_inactivity(due).is_some());
+    host.core.set_auto_exit(true, -1);
+    assert_eq!(host.core.inactivity_deadline(), Some(Duration::ZERO));
+    assert!(host.core.check_inactivity(host.now).is_some());
+    host.core.set_auto_exit(false, 2);
+    assert_eq!(host.core.inactivity_deadline(), None);
+    host.core.pause();
+    assert_eq!(host.core.inactivity_deadline(), None);
 }

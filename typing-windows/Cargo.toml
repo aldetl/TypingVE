@@ -1,6 +1,6 @@
 [package]
 name = "typing-windows"
-version = "1.5.2"
+version = "1.6.0"
 edition = "2024"
 publish = false
 license-file = "../LICENSE"
@@ -15,6 +15,7 @@ typing-host = { path = "../typing-host" }
 windows-sys = { version = "0.52", features = [
     "Win32_Foundation",
     "Win32_Globalization",
+    "Win32_Networking_WinHttp",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_GdiPlus",
     "Win32_Security",
@@ -39,4 +40,4 @@ windows-sys = { version = "0.52", features = [
 ] }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
-windows = { version = "0.52", features = ["ApplicationModel", "Foundation", "Storage", "Win32_System_WinRT"] }
+windows = { version = "0.52", features = ["ApplicationModel", "Foundation", "Foundation_Collections", "Services_Store", "Storage", "Win32_System_WinRT", "Win32_UI_Shell", "Win32_Foundation"] }
