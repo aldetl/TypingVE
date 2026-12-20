@@ -158,6 +158,12 @@ const
   InstallKey = '{#ProductKey}';
   RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
   RunValue = 'TypingVEInstalled';
+type
+  TMonitorDetails = record
+    Size: LongWord;
+    MonitorBounds, WorkBounds: TRect;
+    Flags: LongWord;
+  end;
 var
   Gate: THandle;
   PreviousPath, PreviousBase, PreviousVersion, PreviousArch, PreviousRun, ActivationError: String;
@@ -188,6 +194,10 @@ function GetFileAttributesW(Name: String): LongWord;
   external 'GetFileAttributesW@kernel32.dll stdcall';
 function GetSystemMetrics(Index: Integer): Integer;
   external 'GetSystemMetrics@user32.dll stdcall';
+function MonitorFromWindow(Window: THandle; Flags: LongWord): THandle;
+  external 'MonitorFromWindow@user32.dll stdcall';
+function GetMonitorInfoW(Monitor: THandle; var Details: TMonitorDetails): Boolean;
+  external 'GetMonitorInfoW@user32.dll stdcall';
 function GetWindowLongW(Window: THandle; Index: Integer): Longint;
   external 'GetWindowLongW@user32.dll stdcall';
 function SetWindowLongW(Window: THandle; Index: Integer; Value: Longint): Longint;
@@ -962,6 +972,22 @@ begin
   end;
 end;
 
+procedure FitWizardToWorkArea;
+var Details: TMonitorDetails; Left, Top: Integer;
+begin
+  Details.Size := 40; { Win32 MONITORINFO: DWORD, two RECTs, DWORD. }
+  if not GetMonitorInfoW(MonitorFromWindow(WizardForm.Handle, 2), Details) then
+    RaiseException(SysErrorMessage(DLLGetLastError));
+  Left := WizardForm.Left; Top := WizardForm.Top;
+  if Left + WizardForm.Width > Details.WorkBounds.Right then
+    Left := Details.WorkBounds.Right - WizardForm.Width;
+  if Top + WizardForm.Height > Details.WorkBounds.Bottom then
+    Top := Details.WorkBounds.Bottom - WizardForm.Height;
+  if Left < Details.WorkBounds.Left then Left := Details.WorkBounds.Left;
+  if Top < Details.WorkBounds.Top then Top := Details.WorkBounds.Top;
+  WizardForm.Left := Left; WizardForm.Top := Top;
+end;
+
 procedure ArrangeWizard(Sender: TObject);
 var Gap, Width, HeaderBottom, Bottom, ButtonWidth, ButtonHeight, MemoHeight,
   DirHeight, BodyHeight, MinBodyHeight, DesiredHeight, Chrome, InfoHeight, ChoiceHeight, DesktopHeight, I: Integer;
@@ -1079,6 +1105,7 @@ begin
     WizardForm.FinishedHeadingLabel.Visible := False;
     WizardForm.FinishedLabel.SetBounds(0, 0, Width, WizardForm.FinishedLabel.Height);
     TextHeight(WizardForm.FinishedLabel, Width);
+    FitWizardToWorkArea;
   finally LayingOut := False; end;
 end;
 
