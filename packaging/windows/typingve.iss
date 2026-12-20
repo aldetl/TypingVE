@@ -75,6 +75,12 @@ Name: english; MessagesFile: "compiler:Default.isl"
 Name: chinesesimp; MessagesFile: "ChineseSimplified.isl"
 
 [CustomMessages]
+english.DesktopShortcut=Create a &desktop shortcut
+chinesesimp.DesktopShortcut=创建桌面快捷方式(&D)
+english.DesktopCollision=Another item uses the TypingVE desktop shortcut name. It was left unchanged.
+chinesesimp.DesktopCollision=桌面上已有其他项目使用 TypingVE 快捷方式名称，未对其进行更改。
+english.DesktopRead=Cannot inspect the desktop shortcut. Close any application using it, then try again.
+chinesesimp.DesktopRead=无法检查桌面快捷方式。请关闭正在使用它的应用后重试。
 english.LocalData=Cannot locate an absolute LOCALAPPDATA folder.
 chinesesimp.LocalData=无法找到绝对路径形式的 LOCALAPPDATA 文件夹。
 english.Gate=Cannot acquire the TypingVE installation gate.
@@ -167,6 +173,9 @@ var
   DetectedBase, DetectedVersion, DetectedArch, PrimaryAction, ActionLabel, DetectionError: String;
   RequestedAction, MaintenanceAction, Uninstaller: String;
   RemoveIndex: Integer;
+  DesktopChoice: TNewCheckBox;
+  PreviousDesktopChoice: String;
+  HadDesktopChoice, HadDesktopLink, DesktopProtocol, DesktopChanged: Boolean;
 
 function CreateMutexW(Attributes: Integer; Owner: Boolean; Name: String): THandle;
   external 'CreateMutexW@kernel32.dll stdcall';
@@ -179,6 +188,10 @@ function GetFileAttributesW(Name: String): LongWord;
   external 'GetFileAttributesW@kernel32.dll stdcall';
 function GetSystemMetrics(Index: Integer): Integer;
   external 'GetSystemMetrics@user32.dll stdcall';
+function GetWindowLongW(Window: THandle; Index: Integer): Longint;
+  external 'GetWindowLongW@user32.dll stdcall';
+function SetWindowLongW(Window: THandle; Index: Integer; Value: Longint): Longint;
+  external 'SetWindowLongW@user32.dll stdcall';
 
 function RegistryRoot: Integer;
 begin
@@ -264,6 +277,12 @@ function ReadInstalled: String;
 var Marker: AnsiString;
 begin
   Result := '';
+  PreviousDesktopChoice := '0';
+  HadDesktopChoice := RegQueryStringValue(RegistryRoot, InstallKey, 'DesktopShortcut', PreviousDesktopChoice);
+  if not HadDesktopChoice then PreviousDesktopChoice := '0';
+  if HadDesktopChoice and (PreviousDesktopChoice <> '0') and (PreviousDesktopChoice <> '1') then begin
+    Result := CustomMessage('Registration'); Exit;
+  end;
   HadProduct := RegQueryStringValue(RegistryRoot, InstallKey, 'Path', PreviousPath);
   if not HadProduct then begin
     if RegKeyExists(RegistryRoot, InstallKey) then Result := CustomMessage('Registration');
@@ -367,6 +386,65 @@ begin
     RaiseException(CustomMessage('Activation'));
 end;
 
+function DesktopLink: String;
+begin
+  Result := ExpandConstant('{userdesktop}\TypingVE.lnk');
+end;
+
+function DesktopTargets(Path: String): Boolean;
+var Shell, Link: Variant; Handle: THandle;
+begin
+  Result := False;
+  if (Path = '') or not FileExists(DesktopLink) then Exit;
+  if (GetFileAttributesW(DesktopLink) and $400) <> 0 then Exit;
+  { Shell's shortcut loader can return an empty target for a locked file. }
+  Handle := CreateFileW(DesktopLink, $80000000, 1, 0, 3, $80, 0);
+  if Handle = THandle(-1) then RaiseException(CustomMessage('DesktopRead'));
+  try
+    try
+      Shell := CreateOleObject('WScript.Shell');
+      Link := Shell.CreateShortcut(DesktopLink);
+      Result := (CompareText(Link.TargetPath, AddBackslash(Path) + 'TypingVE.exe') = 0)
+        and (Link.Arguments = '');
+    except
+      Log('Cannot read desktop shortcut ownership: ' + GetExceptionMessage);
+      RaiseException(CustomMessage('DesktopRead'));
+    end;
+  finally CloseHandle(Handle); end;
+end;
+
+function OwnsDesktop: Boolean;
+begin
+  Result := False;
+  if HadProduct and (PreviousDesktopChoice = '1') then Result := DesktopTargets(PreviousPath);
+end;
+
+procedure RestoreDesktop;
+var Value: String;
+begin
+  if not DesktopProtocol then Exit;
+  if DesktopChanged then begin
+    if FileExists(DesktopLink) and not DesktopTargets(ActivePath) and not DesktopTargets(PreviousPath) then
+      RaiseException(CustomMessage('DesktopCollision'));
+    if HadDesktopLink then begin
+      CheckLinks(Recovery + '\desktop.before.lnk');
+      { Windows resolves the Desktop, including legitimate redirected folders. }
+      if not FileCopy(Recovery + '\desktop.before.lnk', DesktopLink, False) or
+        (GetSHA256OfFile(Recovery + '\desktop.before.lnk') <> GetSHA256OfFile(DesktopLink)) then
+        RaiseException(CustomMessage('Activation'));
+    end
+    else if FileExists(DesktopLink) and not DeleteFile(DesktopLink) then
+      RaiseException(CustomMessage('Activation'));
+  end;
+  if HadDesktopChoice then begin
+    if not (RegQueryStringValue(RegistryRoot, InstallKey, 'DesktopShortcut', Value) and (Value = PreviousDesktopChoice))
+      and not RegWriteStringValue(RegistryRoot, InstallKey, 'DesktopShortcut', PreviousDesktopChoice) then
+      RaiseException(CustomMessage('Registration'));
+  end else if RegValueExists(RegistryRoot, InstallKey, 'DesktopShortcut') then
+    if not RegDeleteValue(RegistryRoot, InstallKey, 'DesktopShortcut') then
+      RaiseException(CustomMessage('Registration'));
+end;
+
 procedure DeleteOwned(Root, Name: String);
 var Path, Directory: String;
 begin
@@ -420,12 +498,16 @@ begin
   end;
   if not HadProduct and FileExists(ExpandConstant('{autoprograms}\TypingVE.lnk')) then
     RaiseException(CustomMessage('Collision'));
+  HadDesktopLink := OwnsDesktop;
+  if DesktopChoice.Checked and ((FileExists(DesktopLink) and not HadDesktopLink) or DirExists(DesktopLink)) then
+    RaiseException(CustomMessage('DesktopCollision'));
   Name := '{#VersionFolder}-' + GetDateTimeString('yyyymmddhhnnss', #0, #0); N := 0;
   repeat
     Recovery := ExpandConstant('{app}\.setup\recovery\') + Name + '-' + IntToStr(N); N := N + 1;
   until not DirExists(Recovery);
   CheckLinks(Recovery);
   if not ForceDirectories(Recovery) then RaiseException(CustomMessage('Activation'));
+  if HadDesktopLink then CopyChecked(DesktopLink, Recovery + '\desktop.before.lnk');
   for I := 0 to GetArrayLength(Files) - 1 do begin
     Source := AddBackslash(ActivePath) + Files[I]; CheckLinks(Source);
     if FileExists(Source) then begin
@@ -444,6 +526,13 @@ begin
   SaveState('HadProduct', IntToStr(Ord(HadProduct))); SaveState('HadRun', IntToStr(Ord(HadRun)));
   SaveState('Path', PreviousPath); SaveState('Version', PreviousVersion);
   SaveState('Architecture', PreviousArch); SaveState('Run', PreviousRun);
+  DesktopProtocol := True;
+  DesktopChanged := False;
+  SaveState('DesktopProtocol', '1');
+  SaveState('HadDesktopChoice', IntToStr(Ord(HadDesktopChoice)));
+  SaveState('DesktopChoice', PreviousDesktopChoice);
+  SaveState('HadDesktopLink', IntToStr(Ord(HadDesktopLink)));
+  SaveState('DesktopChanged', '0');
   if not SaveStringsToFile(ExpandConstant('{app}\.setup\transaction.files'), Incoming, False) then
     RaiseException(CustomMessage('Activation'));
   SaveState('State', 'prepared');
@@ -478,6 +567,25 @@ begin
   PreviousRun := GetIniString('Transaction', 'Run', '', StateFile);
   HadProduct := GetIniString('Transaction', 'HadProduct', '', StateFile) = '1';
   HadRun := GetIniString('Transaction', 'HadRun', '', StateFile) = '1';
+  DesktopProtocol := GetIniString('Transaction', 'DesktopProtocol', '', StateFile) = '1';
+  if DesktopProtocol then begin
+    Name := GetIniString('Transaction', 'HadDesktopChoice', '', StateFile);
+    if (Name <> '0') and (Name <> '1') then RaiseException(CustomMessage('Registration'));
+    HadDesktopChoice := Name = '1';
+    PreviousDesktopChoice := GetIniString('Transaction', 'DesktopChoice', '', StateFile);
+    Name := GetIniString('Transaction', 'HadDesktopLink', '', StateFile);
+    if (Name <> '0') and (Name <> '1') then RaiseException(CustomMessage('Registration'));
+    HadDesktopLink := Name = '1';
+    Name := GetIniString('Transaction', 'DesktopChanged', '', StateFile);
+    if (Name <> '0') and (Name <> '1') then RaiseException(CustomMessage('Registration'));
+    DesktopChanged := Name = '1';
+    if ((PreviousDesktopChoice <> '0') and (PreviousDesktopChoice <> '1')) or
+      (HadDesktopLink and not FileExists(Recovery + '\desktop.before.lnk')) then
+      RaiseException(CustomMessage('Registration'));
+    if (HadDesktopChoice and not HadProduct) or
+      (HadDesktopLink and (not HadProduct or (PreviousDesktopChoice <> '1'))) then
+      RaiseException(CustomMessage('Registration'));
+  end;
   if ((GetIniString('Transaction', 'HadProduct', '!', StateFile) <> '0') and not HadProduct)
     or ((GetIniString('Transaction', 'HadRun', '!', StateFile) <> '0') and not HadRun) then
     RaiseException(CustomMessage('Registration'));
@@ -599,6 +707,17 @@ begin
       RaiseException(CustomMessage('Startup'));
     StartupChanged := True;
   end;
+  if DesktopChoice.Checked or HadDesktopLink then begin
+    if FileExists(DesktopLink) and not OwnsDesktop then RaiseException(CustomMessage('DesktopCollision'));
+    SaveState('DesktopChanged', '1'); DesktopChanged := True;
+    if DesktopChoice.Checked then
+      CreateShellLink(DesktopLink, 'TypingVE', ActivePath + '\TypingVE.exe', '', ActivePath,
+        ActivePath + '\TypingVE.exe', 0, SW_SHOWNORMAL)
+    else if FileExists(DesktopLink) and not DeleteFile(DesktopLink) then
+      RaiseException(CustomMessage('Activation'));
+  end;
+  if not RegWriteStringValue(RegistryRoot, InstallKey, 'DesktopShortcut', IntToStr(Ord(DesktopChoice.Checked))) then
+    RaiseException(CustomMessage('Activation'));
   ClearTransaction;
   Committed := True;
   except
@@ -624,6 +743,7 @@ end;
 procedure RestoreRegistration;
 var Value: String;
 begin
+  RestoreDesktop;
   if HadProduct then begin
     if not RestoreValue('BasePath', PreviousBase) or not RestoreValue('Path', PreviousPath)
       or not RestoreValue('Version', PreviousVersion) or not RestoreValue('Architecture', PreviousArch) then
@@ -656,7 +776,7 @@ begin
 end;
 
 function InitializeUninstall: Boolean;
-var Error: String;
+var Error: String; Handle: THandle;
 begin
   Error := AcquireGate;
   if Error = '' then begin
@@ -666,6 +786,18 @@ begin
     Error := CustomMessage('Registration');
   if (Error = '') and HadProduct and not RegWriteStringValue(RegistryRoot, InstallKey, 'Path', PreviousPath) then
     Error := CustomMessage('Registration');
+  if (Error = '') and HadDesktopChoice and
+    not RegWriteStringValue(RegistryRoot, InstallKey, 'DesktopShortcut', PreviousDesktopChoice) then
+    Error := CustomMessage('Registration');
+  if Error = '' then begin
+    try
+      if OwnsDesktop then begin
+        Handle := CreateFileW(DesktopLink, $10000, 0, 0, 3, $80, 0);
+        if Handle = THandle(-1) then Error := CustomMessage('InUse')
+        else CloseHandle(Handle);
+      end;
+    except Error := GetExceptionMessage; end;
+  end;
   if (Error = '') and HadRun and (PreviousRun = StartupCommand(PreviousPath)) then
     if not RegWriteStringValue(RegistryRoot, RunKey, RunValue, PreviousRun) then
       Error := CustomMessage('Startup');
@@ -689,6 +821,8 @@ begin
             ReadList(Directory + '\snapshot.files', Files);
             for I := 0 to GetArrayLength(Files) - 1 do DeleteOwned(Directory, Files[I]);
             if not DeleteFile(Directory + '\snapshot.files') then RaiseException(CustomMessage('InUse'));
+            if FileExists(Directory + '\desktop.before.lnk') and not DeleteFile(Directory + '\desktop.before.lnk') then
+              RaiseException(CustomMessage('InUse'));
             RemoveDir(Directory);
           end;
         end;
@@ -701,7 +835,10 @@ end;
 procedure CurUninstallStepChanged(Step: TUninstallStep);
 var Command, Path: String;
 begin
-  if Step = usUninstall then begin RemoveRecovery; Exit; end;
+  if Step = usUninstall then begin
+    if OwnsDesktop and not DeleteFile(DesktopLink) then RaiseException(CustomMessage('InUse'));
+    RemoveRecovery; Exit;
+  end;
   if Step <> usPostUninstall then Exit;
   if RegQueryStringValue(RegistryRoot, InstallKey, 'BasePath', Path)
     and (CompareText(Path, ExpandConstant('{app}')) = 0) then begin
@@ -713,6 +850,8 @@ begin
       or not RegDeleteValue(RegistryRoot, InstallKey, 'Version')
       or not RegDeleteValue(RegistryRoot, InstallKey, 'Architecture') then
       RaiseException(CustomMessage('Registration'));
+    if RegValueExists(RegistryRoot, InstallKey, 'DesktopShortcut') and
+      not RegDeleteValue(RegistryRoot, InstallKey, 'DesktopShortcut') then RaiseException(CustomMessage('Registration'));
     RegDeleteKeyIfEmpty(RegistryRoot, InstallKey);
   end;
 end;
@@ -825,7 +964,7 @@ end;
 
 procedure ArrangeWizard(Sender: TObject);
 var Gap, Width, HeaderBottom, Bottom, ButtonWidth, ButtonHeight, MemoHeight,
-  DirHeight, BodyHeight, MinBodyHeight, DesiredHeight, Chrome, InfoHeight, ChoiceHeight, I: Integer;
+  DirHeight, BodyHeight, MinBodyHeight, DesiredHeight, Chrome, InfoHeight, ChoiceHeight, DesktopHeight, I: Integer;
 begin
   if LayingOut or (HeaderTitle = nil) then Exit;
   LayingOut := True;
@@ -856,6 +995,11 @@ begin
       if DetectedProduct then MeasureText.Caption := ActionLabel + #13#10#13#10 + MeasureText.Caption;
     end;
     MemoHeight := TextHeight(MeasureText, Width - ScaleX(20)) + Gap;
+    DesktopHeight := 0;
+    if IsInstallAction then begin
+      MeasureText.Caption := DesktopChoice.Caption;
+      DesktopHeight := TextHeight(MeasureText, Width - 3 * Gap) + Gap;
+    end;
     WizardForm.SelectDirLabel.SetBounds(0, 0, Width, WizardForm.SelectDirLabel.Height);
     DirHeight := TextHeight(WizardForm.SelectDirLabel, Width);
     WizardForm.SelectDirBrowseLabel.SetBounds(0, DirHeight + Gap, Width, WizardForm.SelectDirBrowseLabel.Height);
@@ -870,8 +1014,10 @@ begin
     BodyHeight := MemoHeight;
     if DirHeight > BodyHeight then BodyHeight := DirHeight;
     MinBodyHeight := DirHeight;
-    if WizardForm.InnerNotebook.ActivePage = WizardForm.ReadyPage then
-      MinBodyHeight := -2 * WizardForm.Font.Height + Gap;
+    if WizardForm.InnerNotebook.ActivePage = WizardForm.ReadyPage then begin
+      BodyHeight := MemoHeight + DesktopHeight;
+      MinBodyHeight := -2 * WizardForm.Font.Height + Gap + DesktopHeight;
+    end;
     InfoHeight := TextHeight(MaintenancePage.SubCaptionLabel, Width);
     ChoiceHeight := ButtonHeight;
     for I := 0 to MaintenancePage.CheckListBox.Items.Count - 1 do begin
@@ -917,9 +1063,12 @@ begin
       WizardForm.OuterNotebook.Height - InfoHeight - Gap);
     WizardForm.MainPanel.Visible := False;
     WizardForm.ReadyLabel.Visible := False;
-    WizardForm.ReadyMemo.SetBounds(0, 0, Width, WizardForm.OuterNotebook.Height);
+    WizardForm.ReadyMemo.SetBounds(0, 0, Width, WizardForm.OuterNotebook.Height - DesktopHeight);
+    DesktopChoice.Visible := IsInstallAction;
+    if DesktopHeight > 0 then DesktopChoice.SetBounds(0, WizardForm.ReadyMemo.Height + Gap,
+      Width, DesktopHeight - Gap);
     WizardForm.ReadyMemo.WordWrap := True;
-    if MemoHeight > WizardForm.OuterNotebook.Height then WizardForm.ReadyMemo.ScrollBars := ssVertical
+    if MemoHeight > WizardForm.ReadyMemo.Height then WizardForm.ReadyMemo.ScrollBars := ssVertical
     else WizardForm.ReadyMemo.ScrollBars := ssNone;
     WizardForm.StatusLabel.SetBounds(0, 0, Width, WizardForm.StatusLabel.Height);
     TextHeight(WizardForm.StatusLabel, Width);
@@ -984,7 +1133,7 @@ begin
 end;
 
 procedure InitializeWizard;
-var Scale: Cardinal; Width: Integer;
+var Scale: Cardinal; Width: Integer; Choice, SavedChoice: String;
 begin
   TextFactor := 100;
   if RegQueryDWordValue(HKCU, 'Software\Microsoft\Accessibility', 'TextScaleFactor', Scale)
@@ -992,6 +1141,19 @@ begin
   WizardForm.Font.Size := MulDiv(WizardForm.Font.Size, TextFactor, 100);
   WizardForm.Color := clWindow;
   CreateMaintenancePage;
+  DesktopChoice := TNewCheckBox.Create(WizardForm); DesktopChoice.Parent := WizardForm.ReadyPage;
+  DesktopChoice.Font.Assign(WizardForm.Font); DesktopChoice.Caption := CustomMessage('DesktopShortcut');
+  DesktopChoice.Color := WizardForm.Color;
+  { TNewCheckBox does not expose WordWrap; use the native BS_MULTILINE style. }
+  SetWindowLongW(DesktopChoice.Handle, -16, GetWindowLongW(DesktopChoice.Handle, -16) or $2000);
+  DesktopChoice.Checked := RegQueryStringValue(RegistryRoot, InstallKey, 'DesktopShortcut', SavedChoice)
+    and (SavedChoice = '1');
+  if GetIniString('Transaction', 'DesktopProtocol', '', AddBackslash(WizardForm.DirEdit.Text) + '.setup\transaction.ini') = '1' then
+    DesktopChoice.Checked := GetIniString('Transaction', 'DesktopChoice', '', AddBackslash(WizardForm.DirEdit.Text) + '.setup\transaction.ini') = '1';
+  Choice := Lowercase(ExpandConstant('{param:DESKTOPSHORTCUT|keep}'));
+  if Choice = 'yes' then DesktopChoice.Checked := True
+  else if Choice = 'no' then DesktopChoice.Checked := False
+  else if Choice <> 'keep' then RaiseException('Invalid /DESKTOPSHORTCUT value.');
   HeaderTitle := TNewStaticText.Create(WizardForm); HeaderTitle.Parent := WizardForm;
   HeaderTitle.Font.Assign(WizardForm.Font); HeaderTitle.Font.Style := [fsBold];
   HeaderTitle.Color := WizardForm.Color;

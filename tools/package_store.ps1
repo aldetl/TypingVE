@@ -45,23 +45,6 @@ function Read-StoreIdentity {
     return $identity
 }
 
-function Get-SourceIdentity {
-    param([string]$Root, [string[]]$Paths)
-    $revision = & git -C $Root rev-parse HEAD
-    if ($LASTEXITCODE -ne 0) { throw "Cannot identify source repository: $Root" }
-    $status = @(& git -C $Root status --porcelain -- @Paths)
-    if ($LASTEXITCODE -ne 0) { throw "Cannot inspect source state: $Root" }
-    $pathsToHash = @(& git -C $Root -c core.quotepath=false ls-files -c -o --exclude-standard -- @Paths | Sort-Object -Unique)
-    if ($LASTEXITCODE -ne 0 -or -not $pathsToHash.Count) { throw "Cannot enumerate source inputs: $Root" }
-    $files = @($pathsToHash | ForEach-Object {
-        $path = Join-Path $Root $_
-        if (Test-Path -LiteralPath $path -PathType Leaf) {
-            [ordered]@{ path=$_; sha256=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash }
-        } else { [ordered]@{ path=$_; missing=$true } }
-    })
-    [ordered]@{ revision=$revision.Trim(); status=$status; files=$files }
-}
-
 function Assert-PackageLayout {
     param([string]$Root, $Identity, [string]$Version)
     [xml]$manifest = Get-Content -LiteralPath (Join-Path $Root 'AppxManifest.xml') -Raw
@@ -111,6 +94,11 @@ function Assert-PackageLayout {
 $identity = Read-StoreIdentity -Path $IdentityFile -IsDevelopment ([bool]$Development)
 Push-Location -LiteralPath $projectRoot
 try {
+    $inputManifest = (Resolve-Path -LiteralPath $InputSimManifest).Path
+    $inputRoot = Split-Path $inputManifest -Parent
+    $typingPaths = @('Cargo.toml','Cargo.lock','typing-core','typing-host','typing-windows','resources','tools','licenses','packaging/microsoft-store','LICENSE','NOTICE','ARTWORK-LICENSE.md','THIRD_PARTY_NOTICES.md','docs/USER_GUIDE.md','docs/assets/command-mode-movement.png')
+    $inputPaths = @('Cargo.toml','Cargo.lock','src','include','build.rs','LICENSE')
+    $sources = [ordered]@{ typing=(Get-SourceIdentity $projectRoot $typingPaths); inputsim=(Get-SourceIdentity $inputRoot $inputPaths) }
     $metadata = & cargo metadata --no-deps --format-version 1 --locked --offline | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0) { throw 'Cannot read application version.' }
     $version = ($metadata.packages | Where-Object name -eq 'typing-windows').version
@@ -125,11 +113,6 @@ try {
     $archive = Join-Path $output "$name.msix"
     $reportPath = Join-Path $output "$name.manifest.json"
     if ((Test-Path -LiteralPath $archive) -or (Test-Path -LiteralPath $reportPath)) { throw 'This candidate already exists. Preserve it and use another output directory or a newer release version.' }
-    $inputManifest = (Resolve-Path -LiteralPath $InputSimManifest).Path
-    $inputRoot = Split-Path $inputManifest -Parent
-    $typingPaths = @('Cargo.toml','Cargo.lock','typing-core','typing-host','typing-windows','resources','tools','licenses','packaging/microsoft-store','LICENSE','NOTICE','ARTWORK-LICENSE.md','THIRD_PARTY_NOTICES.md','docs/USER_GUIDE.md','docs/assets/command-mode-movement.png')
-    $inputPaths = @('Cargo.toml','Cargo.lock','src','include','build.rs','LICENSE')
-    $sources = [ordered]@{ typing=(Get-SourceIdentity $projectRoot $typingPaths); inputsim=(Get-SourceIdentity $inputRoot $inputPaths) }
     & cargo test -p typing-host languages::tests::shipped_profiles_cover_actual_message_ids_and_keep_english_sources_aligned --locked --offline | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'Language resource verification failed.' }
     & cargo test -p typing-windows distribution::tests --locked --offline | Out-Host
@@ -192,7 +175,7 @@ Required software/artwork/component notices are in licenses/.
 "@ | Set-Content -LiteralPath (Join-Path $stage 'README.txt') -Encoding utf8
     Assert-PackageLayout -Root $stage -Identity $identity -Version $packageVersion
     $after = [ordered]@{ typing=(Get-SourceIdentity $projectRoot $typingPaths); inputsim=(Get-SourceIdentity $inputRoot $inputPaths) }
-    if (($sources | ConvertTo-Json -Depth 10 -Compress) -ne ($after | ConvertTo-Json -Depth 10 -Compress)) { throw 'Source inputs changed while producing the candidate.' }
+    Assert-WindowsPackageSourcesStable $sources $after
     $inventory = @(Get-ChildItem -LiteralPath $stage -Recurse -File | Sort-Object FullName | ForEach-Object { [ordered]@{path=$_.FullName.Substring($stage.Length+1).Replace('\','/'); bytes=$_.Length; sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash} })
     if (-not $StageOnly) {
         & $makeappx pack /d $stage /p $archive | Out-Host

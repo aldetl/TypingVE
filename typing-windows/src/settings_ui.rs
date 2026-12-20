@@ -19,7 +19,6 @@ pub struct Settings {
     pub controls: Vec<HWND>,
     recorder: Option<Recorder>,
     generation: u64,
-    restore_registration: bool,
     updating: bool,
 }
 
@@ -204,7 +203,6 @@ impl Settings {
             controls,
             recorder: None,
             generation: 0,
-            restore_registration: false,
             updating: false,
         };
         unsafe {
@@ -304,6 +302,9 @@ impl Settings {
                     }
                 }
                 CLEAR => {
+                    if self.recorder.is_some() {
+                        self.finish_recording(owner, None);
+                    }
                     let result = self.set_shortcut(owner, None);
                     self.error(SHORTCUT_ERROR, result);
                     self.confirmed();
@@ -427,14 +428,7 @@ impl Settings {
     }
     fn set_shortcut(&mut self, owner: HWND, chord: Option<Chord>) -> Result<(), Message> {
         let shared = SHARED.get().unwrap();
-        let (app, registered, old_id) = {
-            let state = shared.state.lock().unwrap();
-            (
-                state.profiles.application.clone(),
-                state.hotkey_registered,
-                state.hotkey_id,
-            )
-        };
+        let app = shared.state.lock().unwrap().profiles.application.clone();
         let chord = chord.map(shortcut).transpose()?;
         if chord == app.settings.global_hotkey {
             return Ok(());
@@ -450,49 +444,44 @@ impl Settings {
                 typing_host::profiles::Profile::parse(&candidate.document.text, chord)?;
             }
         }
-        let new_id = if old_id == 1 { 2 } else { 1 };
-        if let Some(chord) = chord
-            && unsafe {
-                RegisterHotKey(
-                    owner,
-                    new_id,
-                    hotkey_modifiers(chord) | MOD_NOREPEAT,
-                    chord.key.code() as u32,
-                )
-            } == 0
-        {
-            return Err(last_error(&msg!("settings.register", "Register shortcut")));
-        }
-        if let Err(error) = save(&app, &next) {
-            if chord.is_some() {
-                unsafe {
-                    UnregisterHotKey(owner, new_id);
-                }
-            }
-            return Err(error);
-        }
-        unsafe {
-            if registered {
-                UnregisterHotKey(owner, old_id);
-            }
-            if chord.is_some() && !registered {
-                UnregisterHotKey(owner, new_id);
-            }
-        }
+        // Transfer registration ownership to this UI-thread transaction. The hook
+        // sees a blocked dispatch gate while guarded disk I/O runs without its lock.
+        let mut hotkeys = {
+            let mut state = shared.state.lock().unwrap();
+            std::mem::replace(
+                &mut state.hotkeys,
+                Hotkeys {
+                    blocked: true,
+                    ..Hotkeys::default()
+                },
+            )
+        };
+        let result = hotkeys
+            .replace(
+                &mut NativeHotkeys(owner),
+                app.settings.global_hotkey,
+                chord,
+                || save(&app, &next),
+            )
+            .map_err(|error| hotkeys.failure(error));
         let mut state = shared.state.lock().unwrap();
-        state.hotkey_id = new_id;
-        state.hotkey_registered = registered && chord.is_some();
+        state.hotkeys = hotkeys;
+        result?;
         state.core.set_global_hotkey(chord);
         state.profiles.application = next;
         Ok(())
     }
     fn start_recording(&mut self, owner: HWND) {
         let shared = SHARED.get().unwrap();
-        self.restore_registration = shared.state.lock().unwrap().hotkey_registered;
-        match configure_hotkey(owner, shared, false) {
-            Err(error) => self.error(SHORTCUT_ERROR, Err(error)),
+        let native_required = shared.state.lock().unwrap().hotkeys.native_required;
+        shared.settings_recording.store(true, Ordering::SeqCst);
+        match configure_hotkey(owner, shared, native_required) {
+            Err(error) => {
+                shared.settings_recording.store(false, Ordering::SeqCst);
+                self.error(SHORTCUT_ERROR, Err(error));
+            }
             Ok(()) => {
-                shared.settings_recording.store(true, Ordering::SeqCst);
+                shared.state.lock().unwrap().hotkeys.invalidate();
                 self.generation = shared.generation.load(Ordering::SeqCst);
                 self.recorder = Some(Recorder::default());
                 unsafe {
@@ -513,8 +502,10 @@ impl Settings {
     fn finish_recording(&mut self, owner: HWND, chord: Option<Result<Chord, Message>>) {
         self.recorder = None;
         let shared = SHARED.get().unwrap();
+        shared.state.lock().unwrap().hotkeys.invalidate();
         shared.settings_recording.store(false, Ordering::SeqCst);
-        let result = configure_hotkey(owner, shared, self.restore_registration).and_then(|()| {
+        let native_required = shared.state.lock().unwrap().hotkeys.native_required;
+        let result = configure_hotkey(owner, shared, native_required).and_then(|()| {
             if let Some(chord) = chord {
                 self.set_shortcut(owner, Some(chord?))
             } else {

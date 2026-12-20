@@ -24,6 +24,9 @@ if (($Development -or $UnsignedRelease) -and $CertificateThumbprint) { throw 'A 
 $productionSigning = -not ($Development -or $UnsignedRelease)
 $releaseMode = if ($Development) { 'development' } elseif ($UnsignedRelease) { 'unsigned-release' } else { 'signed-release' }
 $projectRoot = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot 'windows_package_common.ps1')
+$inputManifest = (Resolve-Path -LiteralPath $(if ([IO.Path]::IsPathRooted($InputSimManifest)) { $InputSimManifest } else { Join-Path $projectRoot $InputSimManifest })).Path
+$sources = Get-WindowsPackageSources $projectRoot $inputManifest
 if (-not $CompilerPath) { $CompilerPath = Join-Path $projectRoot 'target/tool-cache/inno-6.7.4/compiler/ISCC.exe' }
 $CompilerPath = (Resolve-Path -LiteralPath $CompilerPath).Path
 $compilerPin = Get-Content -LiteralPath (Join-Path $projectRoot 'packaging/windows/compiler.json') -Raw | ConvertFrom-Json
@@ -61,19 +64,6 @@ function Get-Inventory {
     @(Get-ChildItem -LiteralPath $Root -Recurse -File | Sort-Object FullName | ForEach-Object {
         [ordered]@{path=$_.FullName.Substring($Root.Length+1).Replace('\','/'); bytes=$_.Length;
             sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash}
-    })
-}
-
-function Get-SourceIdentity {
-    param([string]$Root, [string[]]$Paths)
-    $files = foreach ($path in $Paths) {
-        $item = Get-Item -LiteralPath (Join-Path $Root $path)
-        if ($item.PSIsContainer) { Get-ChildItem -LiteralPath $item.FullName -Recurse -File }
-        else { $item }
-    }
-    @($files | Where-Object { $_.Extension -ne '.pyc' } | Sort-Object FullName -Unique | ForEach-Object {
-        [ordered]@{path=$_.FullName.Substring($Root.Length+1).Replace('\','/');
-            bytes=$_.Length; sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash}
     })
 }
 
@@ -149,6 +139,8 @@ Updates are manual: Check for Updates opens a release page; download and run
 the matching Setup package. Quit normally and resolve any unsaved-data or
 cleanup warning before upgrade/removal. Prior program snapshots are retained
 for recovery; profile-format compatibility still governs any downgrade.
+Select Create a desktop shortcut on Setup's Ready page if wanted. The choice
+is initially off and is remembered on upgrade; uninstall removes its owned link.
 The runtime requires no separately installed framework. See USER_GUIDE.md and
 licenses/Typing for instructions and required license/notice material.
 Windows 11 is the installer target. Clean-system, legacy OS and full hardware/
@@ -184,9 +176,7 @@ Package creation does not establish release qualification or owner acceptance.
     $signatureStatus = [string](Get-AuthenticodeSignature -LiteralPath $archive).Status
     if ($productionSigning -and $signatureStatus -ne 'Valid') { throw 'Final Setup signature is not valid.' }
     if ($UnsignedRelease -and $signatureStatus -ne 'NotSigned') { throw 'Unsigned direct-release Setup must have no Authenticode signature.' }
-    $typingPaths = @('Cargo.toml','Cargo.lock','typing-core','typing-host','typing-windows','resources',
-        'tools','packaging/windows','licenses','LICENSE','NOTICE','ARTWORK-LICENSE.md','THIRD_PARTY_NOTICES.md',
-        'docs/USER_GUIDE.md','docs/assets/command-mode-movement.png')
+    Assert-WindowsPackageSourcesStable $sources (Get-WindowsPackageSources $projectRoot $inputManifest)
     $report = [ordered]@{
         applicationVersion=$version; architecture=$Architecture; target=$portable.target
         productId='Aldetl.TypingVE.Installed'; builtUtc=[DateTime]::UtcNow.ToString('o')
@@ -200,8 +190,9 @@ Package creation does not establish release qualification or owner acceptance.
         portableReport=$portableReportPath[0].FullName
         compiler=@{path=$CompilerPath; version=$compilerVersion; sha256=(Get-FileHash -LiteralPath $CompilerPath).Hash}
         scriptSha256=(Get-FileHash -LiteralPath $script).Hash
-        typingInputs=(Get-SourceIdentity $projectRoot $typingPaths)
-        inputSimInputs=(Get-SourceIdentity (Split-Path -Parent $inputManifest) @('Cargo.toml','Cargo.lock','src','include','LICENSE'))
+        sources=$sources
+        typingInputs=$sources.typing
+        inputSimInputs=$sources.inputsim
         verification=@{payload='inventoried'; installation='not run'; ownerUse='pending'; cleanMachines='not run'; publication='not performed'}
     }
     $reportPath = Join-Path $output "TypingVE-$version-win-$Architecture-setup.manifest.json"

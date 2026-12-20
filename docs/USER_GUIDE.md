@@ -12,6 +12,8 @@ The first launch creates editable defaults in `%LOCALAPPDATA%\Packages\<package-
 
 ### Setup edition
 
+On Setup's Ready page, select **Create a desktop shortcut** if wanted. It starts unchecked, remembers your choice for upgrades and repairs, and removes the owned shortcut on uninstall. Start remains available independently.
+
 Run the matching Windows x64 or x86 Setup package to install for your current user, then open **TypingVE** from Start. Setup does not launch the app or enable sign-in startup automatically. Explicit launch shows the main window; closing or minimizing hides it in the tray. Quit any other edition before using it.
 
 Choose the program folder during first installation; the default is `%LOCALAPPDATA%\Programs\TypingVE\`. `TypingVE.exe` is directly inside that folder. Upgrades retain the chosen location. Your editable configuration, profiles, preferences and logs are separate under `%LOCALAPPDATA%\xdetail\typing\`. Defaults are created only for a new data folder. Upgrades and reinstall preserve existing data; portable and Store data are not imported automatically. Use **Import** for mappings you want to copy.
