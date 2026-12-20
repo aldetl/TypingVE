@@ -26,7 +26,7 @@ static HWND page(void) {
 static int text_is(HWND window,const wchar_t *value) {
     wchar_t text[2048];SendMessageW(window,WM_GETTEXT,ARRAYSIZE(text),(LPARAM)text);return wcscmp(text,value)==0;
 }
-static void click(HWND window) { PostMessageW(window,BM_CLICK,0,0);pump(150); }
+static void click(HWND window) { PostMessageW(GetParent(window),WM_COMMAND,MAKEWPARAM(GetDlgCtrlID(window),BN_CLICKED),(LPARAM)window);pump(150); }
 static int write_file(const wchar_t *path,const char *value) {
     FILE *f=NULL;if(_wfopen_s(&f,path,L"wb")||!f)return 0;int ok=fputs(value,f)>=0;return fclose(f)==0&&ok;
 }
@@ -42,7 +42,7 @@ static void record(HWND button,UINT key) {
     pump(200);
 }
 static int block_fits(HWND window) {
-    if(GetWindowTextLengthW(window)==0)return 1;
+    if(SendMessageW(window,WM_GETTEXTLENGTH,0,0)==0)return 1;
     RECT rect;TEXTMETRICW tm;HDC dc=GetDC(window);HFONT font=(HFONT)SendMessageW(window,WM_GETFONT,0,0);
     HGDIOBJ old=SelectObject(dc,font);int ok=GetTextMetricsW(dc,&tm);SelectObject(dc,old);ReleaseDC(window,dc);
     SendMessageW(window,EM_GETRECT,0,(LPARAM)&rect);
@@ -91,33 +91,63 @@ int wmain(int argc,wchar_t **argv) {
     click(GetDlgItem(settings,2035));CHECK(SendMessageW(GetDlgItem(settings,2035),BM_GETCHECK,0,0)==BST_UNCHECKED);CHECK(!text_is(GetDlgItem(settings,2040),L""));CHECK(write_file(config,saved));
     click(GetDlgItem(settings,2035));CHECK(SendMessageW(GetDlgItem(settings,2035),BM_GETCHECK,0,0)==BST_CHECKED);
     puts("PASS immediate timeout/indicator saves, invalid input, disable state, source preservation and conflict rollback");
-    PostMessageW(client,WM_COMMAND,1002,0);pump(200);SetForegroundWindow(client);record(GetDlgItem(settings,2030),'J');
+    PostMessageW(client,WM_COMMAND,1002,0);pump(200);SetForegroundWindow(client);pump(50);
+    if(GetForegroundWindow()!=client){puts("SKIP recording and physical shortcut dispatch: fixture could not acquire foreground focus");goto clear_shortcut;}
+    record(GetDlgItem(settings,2030),'J');
     if(!text_is(GetDlgItem(settings,2037),L"Control+J")){wchar_t value[2048],error[2048];SendMessageW(GetDlgItem(settings,2037),WM_GETTEXT,2048,(LPARAM)value);SendMessageW(GetDlgItem(settings,2038),WM_GETTEXT,2048,(LPARAM)error);fwprintf(stderr,L"record value=%s error=%s foreground=%p client=%p\n",value,error,(void*)GetForegroundWindow(),(void*)client);}
     CHECK(text_is(GetDlgItem(settings,2037),L"Control+J"));CHECK(read_file(config,saved,sizeof(saved))&&strstr(saved,"hotkey=Control+J"));
     {INPUT input[4]={0};for(int i=0;i<4;i++)input[i].type=INPUT_KEYBOARD;
         input[0].ki.wVk=VK_CONTROL;input[1].ki.wVk='J';input[2].ki.wVk='J';input[2].ki.dwFlags=KEYEVENTF_KEYUP;input[3].ki.wVk=VK_CONTROL;input[3].ki.dwFlags=KEYEVENTF_KEYUP;
-        CHECK(SendInput(4,input,sizeof(INPUT))==4);pump(300);wchar_t title[512];GetWindowTextW(client,title,ARRAYSIZE(title));CHECK(wcsstr(title,L"Enabled"));
+        CHECK(GetForegroundWindow()==client);CHECK(SendInput(4,input,sizeof(INPUT))==4);pump(300);wchar_t title[512];GetWindowTextW(client,title,ARRAYSIZE(title));CHECK(wcsstr(title,L"Enabled"));
         CHECK(SendInput(4,input,sizeof(INPUT))==4);pump(300);GetWindowTextW(client,title,ARRAYSIZE(title));CHECK(wcsstr(title,L"Disabled"));
     }
     registered=RegisterHotKey(NULL,77,MOD_CONTROL|MOD_NOREPEAT,'K');CHECK(registered);
     record(GetDlgItem(settings,2030),'K');CHECK(text_is(GetDlgItem(settings,2037),L"Control+J")&&!text_is(GetDlgItem(settings,2038),L""));
     UnregisterHotKey(NULL,77);registered=0;
     CHECK(SetFileAttributesW(config,FILE_ATTRIBUTE_READONLY));record(GetDlgItem(settings,2030),'K');CHECK(text_is(GetDlgItem(settings,2037),L"Control+J"));CHECK(!text_is(GetDlgItem(settings,2038),L""));CHECK(SetFileAttributesW(config,FILE_ATTRIBUTE_NORMAL));
+    registered=RegisterHotKey(NULL,77,MOD_CONTROL|MOD_NOREPEAT,'K');CHECK(registered);CHECK(UnregisterHotKey(NULL,77));registered=0;
+    puts("PASS failed save releases candidate native reservation");
     click(GetDlgItem(settings,2030));PostMessageW(GetDlgItem(settings,2030),WM_KEYDOWN,VK_ESCAPE,0);pump(100);CHECK(text_is(GetDlgItem(settings,2037),L"Control+J"));
-    click(GetDlgItem(settings,2031));CHECK(!IsWindowEnabled(GetDlgItem(settings,2031)));CHECK(read_file(config,source,sizeof(source))&&!strstr(source,"hotkey="));
-    puts("PASS local recording, persistence, registration conflict rollback, Escape and Clear");
+    puts("PASS local recording, persistence, registration conflict rollback and Escape");
+clear_shortcut:
+    CHECK(SetFileAttributesW(config,FILE_ATTRIBUTE_READONLY));click(GetDlgItem(settings,2031));
+    CHECK(SendMessageW(GetDlgItem(settings,2038),WM_GETTEXTLENGTH,0,0)>0);CHECK(IsWindowEnabled(GetDlgItem(settings,2031)));
     for(int language=0;language<2;language++) {
-        HWND combo=GetDlgItem(settings,2020);SendMessageW(combo,CB_SETCURSEL,language+1,0);PostMessageW(settings,WM_COMMAND,MAKEWPARAM(2020,CBN_SELCHANGE),(LPARAM)combo);pump(100);
+        HWND combo=GetDlgItem(settings,2020);CHECK(SendMessageW(combo,CB_GETCOUNT,0,0)>=3);SendMessageW(combo,CB_SETCURSEL,language+1,0);SendMessageW(client,WM_APP+85,0,0);pump(100);
+        CHECK(text_is(GetDlgItem(settings,2036),language==0?L"Enable/disable shortcut:":L"启用/禁用快捷键："));
         for(int size=0;size<3;size++) {
             int dpi=size==2?192:96;
             SetWindowPos(client,NULL,0,0,size==1?360:800,650,SWP_NOMOVE|SWP_NOZORDER);pump(50);
             RECT dpi_bounds;CHECK(GetWindowRect(client,&dpi_bounds));SendMessageW(client,WM_DPICHANGED,MAKELONG(dpi,dpi),(LPARAM)&dpi_bounds);pump(100);
+            CHECK(SendMessageW(GetDlgItem(settings,2038),WM_GETTEXTLENGTH,0,0)>0);CHECK(IsWindowVisible(GetDlgItem(settings,2038)));
             {LOGFONTW lf={0};CHECK(GetObjectW((HFONT)SendMessageW(GetDlgItem(settings,2037),WM_GETFONT,0,0),sizeof(lf),&lf)==sizeof(lf));printf("layout language=%d size=%d font=%ld\n",language,size,lf.lfHeight);}CHECK(block_fits(GetDlgItem(settings,2037)));CHECK(block_fits(GetDlgItem(settings,2038)));CHECK(block_fits(GetDlgItem(settings,2039)));CHECK(block_fits(GetDlgItem(settings,2040)));
             swprintf_s(bitmap,ARRAYSIZE(bitmap),L"%s/settings-%d-%d.bmp",argv[3],language,size);CHECK(capture(bitmap));
             SendMessageW(settings,WM_VSCROLL,SB_BOTTOM,0);pump(50);RECT last,view;GetWindowRect(GetDlgItem(settings,2035),&last);GetClientRect(settings,&view);MapWindowPoints(settings,NULL,(POINT*)&view,2);if(last.bottom>view.bottom){SCROLLINFO si2={0};si2.cbSize=sizeof(si2);si2.fMask=SIF_ALL;GetScrollInfo(settings,SB_VERT,&si2);fprintf(stderr,"layout language=%d size=%d last=%ld view=%ld pos=%d max=%d page=%u\n",language,size,last.bottom,view.bottom,si2.nPos,si2.nMax,si2.nPage);}CHECK(last.bottom<=view.bottom);swprintf_s(bitmap,ARRAYSIZE(bitmap),L"%s/settings-%d-%d-bottom.bmp",argv[3],language,size);CHECK(capture(bitmap));SendMessageW(settings,WM_VSCROLL,SB_TOP,0);
         }
     }
-    puts("PASS bilingual normal/narrow/enlarged layout, wrapped errors and scrolling");
+    puts("PASS bilingual normal/narrow/enlarged layout, wrapped actual save errors and scrolling");
+    CHECK(SetFileAttributesW(config,FILE_ATTRIBUTE_NORMAL));
+    {HWND combo=GetDlgItem(settings,2020);SendMessageW(combo,CB_SETCURSEL,1,0);SendMessageW(client,WM_APP+85,0,0);pump(100);}
+    click(GetDlgItem(settings,2031));CHECK(!IsWindowEnabled(GetDlgItem(settings,2031)));CHECK(read_file(config,source,sizeof(source))&&!strstr(source,"hotkey="));
+    for(int id=0;id<32;id++)PostMessageW(client,WM_HOTKEY,(WPARAM)id,MAKELPARAM(MOD_CONTROL,'J'));
+    PostMessageW(client,WM_HOTKEY,1,0);PostMessageW(client,WM_APP+6,0,0);pump(250);
+    {wchar_t title[512];GetWindowTextW(client,title,ARRAYSIZE(title));CHECK(wcsstr(title,L"Disabled"));}
+    puts("PASS Clear and stale-message rejection");
+    SetForegroundWindow(client);pump(100);
+    if(GetForegroundWindow()==client) {
+        record(GetDlgItem(settings,2030),'J');
+        CHECK(text_is(GetDlgItem(settings,2037),L"Control+J"));
+        CHECK(read_file(config,saved,sizeof(saved))&&strstr(saved,"hotkey=Control+J"));
+        INPUT input[4]={0};for(int i=0;i<4;i++)input[i].type=INPUT_KEYBOARD;
+        input[0].ki.wVk=VK_CONTROL;input[1].ki.wVk='J';input[2].ki.wVk='J';input[2].ki.dwFlags=KEYEVENTF_KEYUP;input[3].ki.wVk=VK_CONTROL;input[3].ki.dwFlags=KEYEVENTF_KEYUP;
+        CHECK(GetForegroundWindow()==client);CHECK(SendInput(4,input,sizeof(INPUT))==4);pump(300);
+        wchar_t title[512];GetWindowTextW(client,title,ARRAYSIZE(title));CHECK(wcsstr(title,L"Enabled"));
+        CHECK(SendInput(4,input,sizeof(INPUT))==4);pump(300);GetWindowTextW(client,title,ARRAYSIZE(title));CHECK(wcsstr(title,L"Disabled"));
+        click(GetDlgItem(settings,2030));click(GetDlgItem(settings,2031));
+        CHECK(!IsWindowEnabled(GetDlgItem(settings,2031)));CHECK(text_is(GetDlgItem(settings,2030),L"Record…"));
+        puts("PASS Clear-to-record while disabled retains native shortcut, physically toggles both ways and Clear cancels recording");
+    } else puts("SKIP physical Clear-to-record regression: fixture could not acquire foreground focus");
+
 cleanup:
     SetFileAttributesW(config,FILE_ATTRIBUTE_NORMAL);
     if(registered)UnregisterHotKey(NULL,77);

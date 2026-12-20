@@ -1,3 +1,56 @@
+
+# Source identities include relevant untracked files and detect additions/removals.
+function Get-SourceIdentity {
+    param([string]$Root, [string[]]$Paths)
+    $Root = (Resolve-Path -LiteralPath $Root).Path.TrimEnd('\')
+    $revision = & git --no-optional-locks -C $Root rev-parse HEAD
+    if ($LASTEXITCODE -ne 0) { throw "Cannot identify source repository: $Root" }
+    $status = @(& git --no-optional-locks -C $Root status --porcelain -- @Paths)
+    if ($LASTEXITCODE -ne 0) { throw "Cannot inspect source state: $Root" }
+    $files = @(); $missing = @(); $conflicts = @()
+    foreach ($relative in $Paths) {
+        $path = Join-Path $Root $relative
+        $parent = Split-Path -Parent $path
+        if (Test-Path -LiteralPath $parent -PathType Container) {
+            $stem = [IO.Path]::GetFileNameWithoutExtension($path)
+            $extension = [IO.Path]::GetExtension($path)
+            $conflictPattern = '^' + [regex]::Escape($stem) + '\.sync-conflict-[^.]+' + [regex]::Escape($extension) + '$'
+            $conflictRegex = [regex]::new($conflictPattern,
+                ([Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant))
+            $conflicts += @(Get-ChildItem -LiteralPath $parent -Force -File |
+                Where-Object { $conflictRegex.IsMatch($_.Name) })
+        }
+        if (-not (Test-Path -LiteralPath $path)) { $missing += $relative.Replace('\','/'); continue }
+        $item = Get-Item -LiteralPath $path -Force
+        $files += if ($item.PSIsContainer) { @(Get-ChildItem -LiteralPath $path -Recurse -Force -File) } else { @($item) }
+    }
+    $conflicts += @($files | Where-Object FullName -Match '\.sync-conflict-')
+    if ($conflicts.Count) {
+        throw ("Resolve relevant source sync conflicts before packaging (files preserved):" + [Environment]::NewLine + (($conflicts.FullName | Sort-Object -Unique) -join [Environment]::NewLine))
+    }
+    $records = @($files | Where-Object { $_.Extension -ne '.pyc' } | Sort-Object FullName -Unique | ForEach-Object {
+        [ordered]@{path=$_.FullName.Substring($Root.Length+1).Replace('\','/'); bytes=$_.Length;
+            sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash}
+    })
+    $records += @($missing | Sort-Object -Unique | ForEach-Object { [ordered]@{path=$_; missing=$true} })
+    [ordered]@{revision=$revision.Trim(); status=$status; files=@($records | Sort-Object { $_.path })}
+}
+function Get-WindowsPackageSources {
+    param([string]$ProjectRoot, [string]$InputSimManifest)
+    $typingPaths = @('Cargo.toml','Cargo.lock','typing-core','typing-host','typing-windows','resources',
+        'tools','packaging','licenses','LICENSE','NOTICE','ARTWORK-LICENSE.md','THIRD_PARTY_NOTICES.md',
+        'docs/USER_GUIDE.md','docs/assets/command-mode-movement.png')
+    $inputPaths = @('Cargo.toml','Cargo.lock','src','include','build.rs','LICENSE')
+    [ordered]@{typing=(Get-SourceIdentity $ProjectRoot $typingPaths);
+        inputsim=(Get-SourceIdentity (Split-Path -Parent $InputSimManifest) $inputPaths)}
+}
+function Assert-WindowsPackageSourcesStable {
+    param($Before, $After)
+    if (($Before | ConvertTo-Json -Depth 12 -Compress) -cne ($After | ConvertTo-Json -Depth 12 -Compress)) {
+        throw 'Source inputs changed while producing the candidate. Outputs are unqualified; no successful candidate report may be written.'
+    }
+}
+
 # Shared build/inspection and shipped notices for portable ZIP and MSIX production.
 function Build-TypingWindowsRuntime {
     param([string]$ProjectRoot, [string]$InputSimManifest,

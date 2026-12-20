@@ -6,6 +6,8 @@ $projectRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'windows_package_common.ps1')
 Push-Location -LiteralPath $projectRoot
 try {
+    $inputManifest = (Resolve-Path -LiteralPath $InputSimManifest).Path
+    $sources = Get-WindowsPackageSources $projectRoot $inputManifest
     & cargo test -p typing-host languages::tests::shipped_profiles_cover_actual_message_ids_and_keep_english_sources_aligned --locked --offline
     if ($LASTEXITCODE -ne 0) { throw 'Language resource verification failed' }
     $runtime = Build-TypingWindowsRuntime -ProjectRoot $projectRoot -InputSimManifest $InputSimManifest -Architecture $Architecture -OutputRoot (Join-Path $projectRoot "target/portable-build/$Architecture")
@@ -131,7 +133,9 @@ component license files and Rust notices are under licenses.
             throw "Archive round-trip mismatch: $($entry.path)"
         }
     }
+    Assert-WindowsPackageSourcesStable $sources (Get-WindowsPackageSources $projectRoot $inputManifest)
     $report = [ordered]@{
+        sources = $sources
         version = $version; target = $triple; builtUtc = [DateTime]::UtcNow.ToString('o')
         rust = $(if ($legacy) { rustup run nightly-2026-04-15 rustc --version } else { rustc --version }); crt = 'static'; imports = $dependencies
         msvcToolset = $runtime.MsvcToolset; windowsSdk = $runtime.SdkBin; inspectionTool = $runtime.InspectionTool
@@ -140,7 +144,7 @@ component license files and Rust notices are under licenses.
         unpackedBytes = ($inventory | ForEach-Object { $_.bytes } | Measure-Object -Sum).Sum
         extractedPackage = $extractedPackage; files = $inventory
     }
-    $report | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $dist "$packageName.manifest.json") -Encoding utf8
+    $report | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath (Join-Path $dist "$packageName.manifest.json") -Encoding utf8
     Write-Output ($report | ConvertTo-Json -Depth 3)
 } finally {
     Pop-Location

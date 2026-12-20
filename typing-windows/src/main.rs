@@ -45,6 +45,7 @@ use windows_sys::Win32::{
 const WM_RPC: u32 = WM_APP + 1;
 const WM_STATUS: u32 = WM_APP + 2;
 const WM_TRAY: u32 = WM_APP + 3;
+const WM_HOOK_HOTKEY: u32 = WM_APP + 6;
 const ENABLE: usize = 1001;
 const DISABLE: usize = 1002;
 const QUIT: usize = 1003;
@@ -68,13 +69,239 @@ fn modifier(key: Key) -> bool {
     MODIFIER_CODES.contains(&key.code())
 }
 
+// Native registration ownership and shortcut dispatch fencing stay together.
+// Failed removals remain owned and block dispatch until checked reconciliation.
+#[derive(Default)]
+struct Hotkeys {
+    owned: BTreeMap<i32, Chord>,
+    active: Option<i32>,
+    next_id: i32,
+    epoch: u64,
+    native_required: bool,
+    blocked: bool,
+}
+trait HotkeyApi {
+    fn register(&mut self, id: i32, chord: Chord) -> Result<(), Message>;
+    fn unregister(&mut self, id: i32) -> Result<(), Message>;
+}
+struct NativeHotkeys(HWND);
+impl HotkeyApi for NativeHotkeys {
+    fn register(&mut self, id: i32, chord: Chord) -> Result<(), Message> {
+        let ok = unsafe {
+            RegisterHotKey(
+                self.0,
+                id,
+                hotkey_modifiers(chord) | MOD_NOREPEAT,
+                chord.key.code() as u32,
+            )
+        };
+        native_hotkey_result(ok).map_err(|error| {
+            msg!(
+                "main.detail",
+                "{text}\r\n{error}",
+                text = msg!("settings.register", "Register shortcut"),
+                error = error
+            )
+        })
+    }
+    fn unregister(&mut self, id: i32) -> Result<(), Message> {
+        native_hotkey_result(unsafe { UnregisterHotKey(self.0, id) }).map_err(|error| {
+            msg!(
+                "main.detail",
+                "{text}\r\n{error}",
+                text = msg!(
+                    "settings.unregister",
+                    "Remove shortcut registration {arg0}",
+                    arg0 = id
+                ),
+                error = error
+            )
+        })
+    }
+}
+fn native_hotkey_result(ok: BOOL) -> Result<(), Message> {
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(msg!(
+            "main.global_hotkey_update_failed",
+            "global hotkey update failed: {arg0}",
+            arg0 = std::io::Error::last_os_error()
+        ))
+    }
+}
+impl Hotkeys {
+    fn failure(&self, error: Message) -> Message {
+        if self.blocked {
+            msg!(
+                "settings.shortcut_recovery_failed",
+                "Shortcut cleanup or restoration is incomplete. Shortcut input is suspended: {arg0}",
+                arg0 = error
+            )
+        } else {
+            error
+        }
+    }
+    fn invalidate(&mut self) {
+        // Saturation blocks dispatch rather than ever accepting a wrapped token.
+        if let Some(epoch) = self.epoch.checked_add(1) {
+            self.epoch = epoch;
+        } else {
+            self.blocked = true;
+        }
+    }
+    fn acquire(&mut self, api: &mut impl HotkeyApi, chord: Chord) -> Result<i32, Message> {
+        if self.next_id > 0xbfff {
+            return Err(msg!(
+                "settings.shortcut_ids_exhausted",
+                "Shortcut registration identities exhausted; restart TypingVE."
+            ));
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        api.register(id, chord)?;
+        self.owned.insert(id, chord);
+        Ok(id)
+    }
+    fn retire(&mut self, api: &mut impl HotkeyApi, id: i32) -> Result<(), Message> {
+        if self.active == Some(id) {
+            self.active = None;
+        }
+        match api.unregister(id) {
+            Ok(()) => {
+                self.owned.remove(&id);
+                Ok(())
+            }
+            Err(error) => {
+                self.blocked = true;
+                Err(error)
+            }
+        }
+    }
+    fn cleanup(&mut self, api: &mut impl HotkeyApi) -> Result<(), Message> {
+        let mut errors = Vec::new();
+        for id in self.owned.keys().copied().collect::<Vec<_>>() {
+            if let Err(error) = self.retire(api, id) {
+                errors.push(error);
+            }
+        }
+        self.blocked = !errors.is_empty() || self.epoch == u64::MAX;
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("\r\n"))
+        }
+    }
+    fn configure(
+        &mut self,
+        api: &mut impl HotkeyApi,
+        chord: Option<Chord>,
+        native_required: bool,
+        suspended: bool,
+    ) -> Result<(), Message> {
+        // The lifecycle route survives an empty chord and failed native calls.
+        // Recording affects acquisition only; it does not own the route.
+        self.native_required = native_required;
+        let native = native_required && !suspended;
+        if !self.blocked
+            && self.active.and_then(|id| self.owned.get(&id).copied()) == chord.filter(|_| native)
+        {
+            return Ok(());
+        }
+        self.invalidate();
+        self.cleanup(api)?;
+        if let Some(chord) = chord.filter(|_| native) {
+            match self.acquire(api, chord) {
+                Ok(id) => self.active = Some(id),
+                Err(error) => {
+                    self.blocked = true;
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+    fn replace(
+        &mut self,
+        api: &mut impl HotkeyApi,
+        old: Option<Chord>,
+        new: Option<Chord>,
+        save: impl FnOnce() -> Result<(), Message>,
+    ) -> Result<(), Message> {
+        // Reconcile retained ownership without reacquiring the obsolete chord.
+        // Clear/replacement must remain possible when restoration was rejected.
+        self.invalidate();
+        if self.blocked {
+            self.cleanup(api)?;
+        }
+        let prepared = new.map(|chord| self.acquire(api, chord)).transpose()?;
+        if let Some(id) = self.active
+            && let Err(error) = self.retire(api, id)
+        {
+            let mut errors = vec![error];
+            if let Some(candidate) = prepared
+                && let Err(error) = self.retire(api, candidate)
+            {
+                errors.push(error);
+            }
+            return Err(errors.join("\r\n"));
+        }
+        // Validation-only registrations must be gone before a hook-mode save.
+        let preparation = if !self.native_required {
+            prepared
+                .map(|id| self.retire(api, id))
+                .transpose()
+                .map(|_| ())
+        } else {
+            Ok(())
+        };
+        let result = preparation.and_then(|()| save());
+        if let Err(error) = result {
+            let mut errors = vec![error];
+            // A failed removal remains unresolved; do not retry it in this transaction.
+            if !self.blocked {
+                if let Err(error) = self.cleanup(api) {
+                    errors.push(error);
+                }
+                if !self.blocked
+                    && self.native_required
+                    && let Some(chord) = old
+                {
+                    match self.acquire(api, chord) {
+                        Ok(id) => self.active = Some(id),
+                        Err(error) => {
+                            self.blocked = true;
+                            errors.push(error);
+                        }
+                    }
+                }
+            }
+            return Err(errors.join("\r\n"));
+        }
+        self.active = prepared.filter(|_| self.native_required);
+        Ok(())
+    }
+    fn accepts_native(&self, id: usize, packed: isize) -> bool {
+        !self.blocked
+            && self.active.is_some_and(|active| {
+                active as usize == id
+                    && self.owned.get(&active).is_some_and(|chord| {
+                        (packed as u32 & 0xffff) == hotkey_modifiers(*chord)
+                            && ((packed as u32 >> 16) & 0xffff) == chord.key.code() as u32
+                    })
+            })
+    }
+    fn accepts_hook(&self, epoch: u64) -> bool {
+        !self.blocked && self.epoch != u64::MAX && self.active.is_none() && self.epoch == epoch
+    }
+}
+
 struct State {
     host: Session,
     profiles: typing_host::profiles::Activation,
     recorder: Option<typing_host::profiles::Recorder>,
     recorded_downs: BTreeSet<Key>,
-    hotkey_registered: bool,
-    hotkey_id: i32,
+    hotkeys: Hotkeys,
     physical: BTreeSet<Key>,
     visible: BTreeSet<Key>,
     effective: BTreeSet<Key>,
@@ -410,13 +637,13 @@ unsafe extern "system" fn keyboard_hook(code: i32, w: WPARAM, l: LPARAM) -> LRES
         consume = true;
     } else if down && !shared.settings_recording.load(Ordering::SeqCst) && held_hotkey(&state, key)
     {
-        if !repeated {
+        if !repeated && !state.hotkeys.blocked {
             unsafe {
                 PostMessageW(
                     shared.main_window.load(Ordering::SeqCst) as HWND,
-                    WM_HOTKEY,
-                    1,
-                    0,
+                    WM_HOOK_HOTKEY,
+                    state.hotkeys.epoch as u32 as usize,
+                    (state.hotkeys.epoch >> 32) as u32 as isize,
                 );
             }
         }
@@ -1010,42 +1237,13 @@ fn worker(shared: Arc<Shared>, mut output: Output<WindowsBackend>) {
 }
 
 fn configure_hotkey(window: HWND, shared: &Shared, registered: bool) -> Result<(), Message> {
-    let (chord, current, id) = {
-        let state = shared.state.lock().unwrap();
-        (
-            state.core.config().global_hotkey,
-            state.hotkey_registered,
-            state.hotkey_id,
-        )
-    };
-    let Some(chord) = chord else {
-        return Ok(());
-    };
-    let registered = registered && !shared.settings_recording.load(Ordering::SeqCst);
-    if current == registered {
-        return Ok(());
-    }
-    let success = unsafe {
-        if registered {
-            RegisterHotKey(
-                window,
-                id,
-                hotkey_modifiers(chord) | MOD_NOREPEAT,
-                chord.key.code() as u32,
-            )
-        } else {
-            UnregisterHotKey(window, id)
-        }
-    };
-    if success == 0 {
-        return Err(msg!(
-            "main.global_hotkey_update_failed",
-            "global hotkey update failed: {arg0}",
-            arg0 = std::io::Error::last_os_error()
-        ));
-    }
-    shared.state.lock().unwrap().hotkey_registered = registered;
-    Ok(())
+    let mut state = shared.state.lock().unwrap();
+    let chord = state.core.config().global_hotkey;
+    let suspended = shared.settings_recording.load(Ordering::SeqCst);
+    let result = state
+        .hotkeys
+        .configure(&mut NativeHotkeys(window), chord, registered, suspended);
+    result.map_err(|error| state.hotkeys.failure(error))
 }
 fn tray_menu(next: Lifecycle) -> Result<HMENU, Message> {
     unsafe {
@@ -1101,19 +1299,30 @@ unsafe extern "system" fn main_window(window: HWND, message: u32, w: WPARAM, l: 
             }
             0
         }
-        WM_HOTKEY => {
+        WM_HOTKEY | WM_HOOK_HOTKEY => {
             if shared.record_owner.load(Ordering::SeqCst) != 0
                 || shared.settings_recording.load(Ordering::SeqCst)
                 || unsafe { IsWindowEnabled(window) } == 0
             {
                 return 0;
             }
-            let next = shared.state.lock().unwrap().host.toggle_target();
+            let state = shared.state.lock().unwrap();
+            let valid = if message == WM_HOTKEY {
+                state.hotkeys.accepts_native(w, l)
+            } else {
+                let epoch = w as u32 as u64 | ((l as u32 as u64) << 32);
+                state.core.config().global_hotkey.is_some() && state.hotkeys.accepts_hook(epoch)
+            };
+            if !valid || state.target == Lifecycle::Quit {
+                return 0;
+            }
+            let next = state.host.toggle_target();
+            drop(state);
             shared.lifecycle(next);
             0
         }
         WM_STATUS => {
-            let (mut text, quit, failed) =
+            let (mut text, quit, mut failed) =
                 *unsafe { Box::from_raw(l as *mut (Message, bool, bool)) };
             ui::profile_status();
             if !quit {
@@ -1133,6 +1342,20 @@ unsafe extern "system" fn main_window(window: HWND, message: u32, w: WPARAM, l: 
                         "{text}\r\n{error}",
                         text = text,
                         error = error
+                    );
+                }
+            }
+            if quit {
+                let mut state = shared.state.lock().unwrap();
+                state.hotkeys.invalidate();
+                if let Err(error) = state.hotkeys.cleanup(&mut NativeHotkeys(window)) {
+                    logging::error("hotkey", format_args!("{error}"));
+                    failed = true;
+                    text = msg!(
+                        "main.detail",
+                        "{text}\r\n{error}",
+                        text = text,
+                        error = state.hotkeys.failure(error)
                     );
                 }
             }
@@ -1395,8 +1618,7 @@ fn run(runtime: &mut Option<store::Runtime>) -> Result<(), Message> {
             profiles,
             recorder: None,
             recorded_downs: BTreeSet::new(),
-            hotkey_registered: false,
-            hotkey_id: 1,
+            hotkeys: Hotkeys::default(),
             physical: BTreeSet::new(),
             visible: BTreeSet::new(),
             effective: BTreeSet::new(),
@@ -1488,9 +1710,6 @@ fn run(runtime: &mut Option<store::Runtime>) -> Result<(), Message> {
         }
     }
     message_loop();
-    unsafe {
-        UnregisterHotKey(main, shared.state.lock().unwrap().hotkey_id);
-    }
     logging::info("lifecycle", format_args!("joining worker"));
     let _ = worker.join();
     logging::info("lifecycle", format_args!("worker stopped"));
@@ -1545,6 +1764,411 @@ fn main() {
 #[cfg(test)]
 mod host_tests {
     use super::*;
+
+    #[derive(Default)]
+    struct FakeHotkeys {
+        registrations: BTreeMap<i32, Chord>,
+        registers: usize,
+        removes: usize,
+        fail_register: BTreeSet<usize>,
+        reject_chord: Option<Chord>,
+        fail_remove: BTreeSet<usize>,
+    }
+    impl HotkeyApi for FakeHotkeys {
+        fn register(&mut self, id: i32, chord: Chord) -> Result<(), Message> {
+            self.registers += 1;
+            if self.fail_register.contains(&self.registers) || self.reject_chord == Some(chord) {
+                return Err(Message::from("register rejected"));
+            }
+            assert!(self.registrations.insert(id, chord).is_none());
+            Ok(())
+        }
+        fn unregister(&mut self, id: i32) -> Result<(), Message> {
+            self.removes += 1;
+            if self.fail_remove.contains(&self.removes) {
+                return Err(Message::from("remove rejected"));
+            }
+            assert!(self.registrations.remove(&id).is_some());
+            Ok(())
+        }
+    }
+    fn chord(key: &str) -> Chord {
+        key.parse().unwrap()
+    }
+    fn packed(chord: Chord) -> isize {
+        (hotkey_modifiers(chord) | ((chord.key.code() as u32) << 16)) as isize
+    }
+    #[test]
+    fn shortcut_replace_clear_and_failed_save_restore_confirmed_ownership() {
+        for native in [false, true] {
+            for clear in [false, true] {
+                for save_ok in [false, true] {
+                    let mut keys = Hotkeys::default();
+                    let mut api = FakeHotkeys::default();
+                    let old = Some(chord("Control+J"));
+                    let new = if clear {
+                        None
+                    } else {
+                        Some(chord("Control+K"))
+                    };
+                    keys.configure(&mut api, old, native, false).unwrap();
+                    let old_id = keys.active;
+                    let epoch = keys.epoch;
+                    let result = keys.replace(&mut api, old, new, || {
+                        if save_ok {
+                            Ok(())
+                        } else {
+                            Err(Message::from("save rejected"))
+                        }
+                    });
+                    assert_eq!(result.is_ok(), save_ok);
+                    assert!(!keys.accepts_hook(epoch));
+                    assert_eq!(keys.owned, api.registrations);
+                    assert!(!keys.blocked);
+                    let expected = if save_ok { new } else { old };
+                    assert_eq!(
+                        keys.active.and_then(|id| keys.owned.get(&id).copied()),
+                        expected.filter(|_| native)
+                    );
+                    assert_eq!(keys.owned.len(), usize::from(native && expected.is_some()));
+                    if let Some(id) = old_id {
+                        assert!(!keys.accepts_native(id as usize, packed(chord("Control+J"))));
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn shortcut_failed_retirement_never_saves_and_retains_failed_ownership() {
+        for clear in [false, true] {
+            let mut keys = Hotkeys::default();
+            let mut api = FakeHotkeys::default();
+            let old = Some(chord("Control+J"));
+            keys.configure(&mut api, old, true, false).unwrap();
+            let old_id = keys.active.unwrap();
+            api.fail_remove.insert(1);
+            assert!(
+                keys.replace(
+                    &mut api,
+                    old,
+                    if clear {
+                        None
+                    } else {
+                        Some(chord("Control+K"))
+                    },
+                    || panic!("must not save")
+                )
+                .is_err()
+            );
+            assert!(keys.blocked);
+            assert!(keys.owned.contains_key(&old_id));
+            assert_eq!(keys.owned, api.registrations);
+            assert!(!keys.accepts_native(old_id as usize, packed(chord("Control+J"))));
+            assert!(!keys.accepts_hook(keys.epoch));
+            api.fail_remove.clear();
+            keys.configure(&mut api, old, true, false).unwrap();
+            assert!(!keys.blocked);
+            assert_ne!(keys.active, Some(old_id));
+        }
+    }
+    #[test]
+    fn shortcut_failed_temporary_cleanup_prevents_hook_mode_save() {
+        let mut keys = Hotkeys::default();
+        let mut api = FakeHotkeys::default();
+        api.fail_remove.insert(1);
+        assert!(
+            keys.replace(
+                &mut api,
+                Some(chord("Control+J")),
+                Some(chord("Control+K")),
+                || panic!("must not save")
+            )
+            .is_err()
+        );
+        assert!(keys.blocked);
+        assert_eq!(keys.owned, api.registrations);
+        assert_eq!(keys.owned.len(), 1);
+        assert!(!keys.accepts_hook(keys.epoch));
+        api.fail_remove.clear();
+        keys.configure(&mut api, Some(chord("Control+J")), false, false)
+            .unwrap();
+        assert!(keys.accepts_hook(keys.epoch));
+        assert!(keys.owned.is_empty());
+    }
+    #[test]
+    fn shortcut_save_and_cleanup_errors_are_both_retained() {
+        let mut keys = Hotkeys::default();
+        let mut api = FakeHotkeys::default();
+        let old = Some(chord("Control+J"));
+        keys.configure(&mut api, old, true, false).unwrap();
+        api.fail_remove.insert(2);
+        let error = keys
+            .replace(&mut api, old, Some(chord("Control+K")), || {
+                Err(Message::from("save rejected"))
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("save rejected") && error.contains("remove rejected"));
+        assert!(keys.blocked);
+        assert_eq!(keys.owned, api.registrations);
+        api.fail_remove.clear();
+        keys.configure(&mut api, old, true, false).unwrap();
+        assert_eq!(keys.owned.len(), 1);
+        assert!(!keys.blocked);
+    }
+    #[test]
+    fn shortcut_failed_restore_is_reported_and_explicit_reconciliation_recovers() {
+        let mut keys = Hotkeys::default();
+        let mut api = FakeHotkeys::default();
+        let old = Some(chord("Control+J"));
+        keys.configure(&mut api, old, true, false).unwrap();
+        api.fail_register.insert(3);
+        let error = keys
+            .replace(&mut api, old, Some(chord("Control+K")), || {
+                Err(Message::from("save rejected"))
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("save rejected") && error.contains("register rejected"));
+        assert!(keys.blocked);
+        assert!(keys.owned.is_empty());
+        assert!(!keys.accepts_hook(keys.epoch));
+        keys.configure(&mut api, old, true, false).unwrap();
+        assert!(!keys.blocked);
+    }
+    #[test]
+    fn shortcut_conflict_preserves_old_registration_without_saving() {
+        let mut keys = Hotkeys::default();
+        let mut api = FakeHotkeys::default();
+        let old = Some(chord("Control+J"));
+        keys.configure(&mut api, old, true, false).unwrap();
+        let id = keys.active;
+        api.fail_register.insert(2);
+        assert!(
+            keys.replace(&mut api, old, Some(chord("Control+K")), || panic!(
+                "must not save"
+            ))
+            .is_err()
+        );
+        assert_eq!(keys.active, id);
+        assert_eq!(keys.owned, api.registrations);
+        assert!(!keys.blocked);
+    }
+    #[test]
+    fn shortcut_native_ids_and_hook_epochs_reject_stale_notifications() {
+        let mut keys = Hotkeys::default();
+        let mut api = FakeHotkeys::default();
+        let old = Some(chord("Control+J"));
+        keys.configure(&mut api, old, true, false).unwrap();
+        let id = keys.active.unwrap();
+        assert!(keys.accepts_native(id as usize, packed(chord("Control+J"))));
+        assert!(!keys.accepts_native(id as usize, packed(chord("Control+K"))));
+        assert!(!keys.accepts_native((id + 1) as usize, packed(chord("Control+J"))));
+        assert!(!keys.accepts_hook(keys.epoch));
+        keys.configure(&mut api, old, false, false).unwrap();
+        let epoch = keys.epoch;
+        assert!(keys.accepts_hook(epoch));
+        assert!(!keys.accepts_native(id as usize, packed(chord("Control+J"))));
+        keys.invalidate();
+        assert!(!keys.accepts_hook(epoch));
+        keys.configure(&mut api, old, true, false).unwrap();
+        assert_ne!(keys.active, Some(id));
+        keys.next_id = 0xc000;
+        let active = keys.active;
+        assert!(
+            keys.replace(&mut api, old, Some(chord("Control+K")), || panic!(
+                "must not save"
+            ))
+            .is_err()
+        );
+        assert_eq!(keys.active, active);
+    }
+
+    #[test]
+    fn shortcut_failed_suspend_and_shutdown_keep_all_unremoved_ids() {
+        let mut keys = Hotkeys::default();
+        let mut api = FakeHotkeys::default();
+        let old = Some(chord("Control+J"));
+        keys.configure(&mut api, old, true, false).unwrap();
+        api.fail_remove.extend([1, 2]);
+        assert!(
+            keys.replace(&mut api, old, Some(chord("Control+K")), || panic!(
+                "must not save"
+            ))
+            .is_err()
+        );
+        assert_eq!(keys.owned.len(), 2);
+        assert_eq!(keys.owned, api.registrations);
+        api.fail_remove.insert(3);
+        assert!(keys.cleanup(&mut api).is_err());
+        assert_eq!(keys.owned.len(), 1);
+        assert_eq!(keys.owned, api.registrations);
+        assert!(keys.blocked);
+        api.fail_remove.clear();
+        keys.configure(&mut api, old, true, false).unwrap();
+        api.fail_remove.insert(api.removes + 1);
+        assert!(keys.configure(&mut api, old, true, true).is_err());
+        assert!(keys.native_required);
+        assert!(keys.blocked);
+        assert_eq!(keys.owned, api.registrations);
+        api.fail_remove.clear();
+        keys.configure(&mut api, old, true, true).unwrap();
+        assert!(keys.native_required);
+        assert!(keys.owned.is_empty());
+    }
+
+    #[test]
+    fn shortcut_empty_and_clear_to_set_preserve_native_route() {
+        for native in [false, true] {
+            for clear_first in [false, true] {
+                for save_ok in [false, true] {
+                    let mut keys = Hotkeys::default();
+                    let mut api = FakeHotkeys::default();
+                    let initial = clear_first.then(|| chord("Control+J"));
+                    keys.configure(&mut api, initial, native, false).unwrap();
+                    if clear_first {
+                        keys.replace(&mut api, initial, None, || Ok(())).unwrap();
+                    }
+                    let new = chord("Control+K");
+                    let result = keys.replace(&mut api, None, Some(new), || {
+                        if save_ok {
+                            Ok(())
+                        } else {
+                            Err(Message::from("save rejected"))
+                        }
+                    });
+                    assert_eq!(result.is_ok(), save_ok);
+                    assert_eq!(keys.native_required, native);
+                    assert_eq!(
+                        keys.active.and_then(|id| keys.owned.get(&id).copied()),
+                        (native && save_ok).then_some(new)
+                    );
+                    assert_eq!(keys.owned, api.registrations);
+                    assert_eq!(api.registrations.len(), usize::from(native && save_ok));
+                }
+            }
+        }
+    }
+    #[test]
+    fn shortcut_recording_without_a_chord_preserves_route_for_later_save() {
+        for native in [false, true] {
+            let mut keys = Hotkeys::default();
+            let mut api = FakeHotkeys::default();
+            keys.configure(&mut api, None, native, false).unwrap();
+            keys.configure(&mut api, None, native, true).unwrap();
+            assert_eq!(keys.native_required, native);
+            assert!(keys.owned.is_empty());
+            keys.invalidate(); // Recording cancellation/completion retires queued hook requests.
+            keys.configure(&mut api, None, keys.native_required, false)
+                .unwrap();
+            let new = chord("Control+J");
+            keys.replace(&mut api, None, Some(new), || Ok(())).unwrap();
+            assert_eq!(
+                keys.active.and_then(|id| keys.owned.get(&id).copied()),
+                native.then_some(new)
+            );
+        }
+    }
+    #[test]
+    fn shortcut_recording_restores_latest_lifecycle_route() {
+        for initial in [false, true] {
+            for old in [None, Some(chord("Control+J"))] {
+                let mut keys = Hotkeys::default();
+                let mut api = FakeHotkeys::default();
+                keys.configure(&mut api, old, initial, false).unwrap();
+                keys.configure(&mut api, old, initial, true).unwrap();
+                assert!(keys.owned.is_empty());
+                keys.configure(&mut api, old, !initial, true).unwrap();
+                assert_eq!(keys.native_required, !initial);
+                assert!(keys.owned.is_empty());
+                keys.configure(&mut api, old, keys.native_required, false)
+                    .unwrap();
+                assert_eq!(
+                    keys.active.and_then(|id| keys.owned.get(&id).copied()),
+                    old.filter(|_| !initial)
+                );
+                let new = chord("Control+K");
+                keys.replace(&mut api, old, Some(new), || Ok(())).unwrap();
+                assert_eq!(
+                    keys.active.and_then(|id| keys.owned.get(&id).copied()),
+                    (!initial).then_some(new)
+                );
+                assert_eq!(keys.owned, api.registrations);
+            }
+        }
+    }
+    #[test]
+    fn shortcut_failed_native_calls_preserve_requested_route_for_recovery() {
+        let mut keys = Hotkeys::default();
+        let mut api = FakeHotkeys::default();
+        let old = Some(chord("Control+J"));
+        api.fail_register.insert(1);
+        assert!(keys.configure(&mut api, old, true, false).is_err());
+        assert!(keys.native_required);
+        assert!(keys.blocked);
+        keys.configure(&mut api, old, true, true).unwrap();
+        assert!(keys.native_required);
+        assert!(keys.owned.is_empty());
+        keys.configure(&mut api, old, keys.native_required, false)
+            .unwrap();
+        assert!(keys.active.is_some());
+        api.fail_remove.insert(api.removes + 1);
+        assert!(keys.configure(&mut api, old, false, false).is_err());
+        assert!(!keys.native_required);
+        assert!(keys.blocked);
+        keys.configure(&mut api, old, keys.native_required, false)
+            .unwrap();
+        assert!(keys.owned.is_empty());
+        assert!(keys.accepts_hook(keys.epoch));
+    }
+    #[test]
+    fn shortcut_empty_route_recovers_failed_save_cleanup_before_next_set() {
+        let mut keys = Hotkeys::default();
+        let mut api = FakeHotkeys::default();
+        keys.configure(&mut api, None, true, false).unwrap();
+        api.fail_remove.insert(1);
+        let new = chord("Control+J");
+        assert!(
+            keys.replace(&mut api, None, Some(new), || Err(Message::from(
+                "save rejected"
+            )))
+            .is_err()
+        );
+        assert!(keys.native_required);
+        assert!(keys.blocked);
+        assert_eq!(keys.owned.len(), 1);
+        keys.configure(&mut api, None, true, false).unwrap();
+        assert!(keys.native_required);
+        assert!(!keys.blocked);
+        assert!(keys.owned.is_empty());
+        keys.replace(&mut api, None, Some(new), || Ok(())).unwrap();
+        assert!(keys.active.is_some());
+        assert_eq!(keys.owned, api.registrations);
+    }
+    #[test]
+    fn shortcut_explicit_change_can_resolve_an_unavailable_saved_chord() {
+        for clear in [false, true] {
+            let mut keys = Hotkeys::default();
+            let mut api = FakeHotkeys::default();
+            let old = chord("Control+J");
+            keys.configure(&mut api, Some(old), true, false).unwrap();
+            api.reject_chord = Some(old);
+            assert!(
+                keys.replace(&mut api, Some(old), Some(chord("Control+K")), || Err(
+                    Message::from("save rejected")
+                ))
+                .is_err()
+            );
+            assert!(keys.blocked);
+            assert!(keys.owned.is_empty());
+            let new = (!clear).then(|| chord("Control+L"));
+            keys.replace(&mut api, Some(old), new, || Ok(())).unwrap();
+            assert!(!keys.blocked);
+            assert!(keys.native_required);
+            assert_eq!(keys.active.and_then(|id| keys.owned.get(&id).copied()), new);
+            assert_eq!(keys.owned, api.registrations);
+        }
+    }
     #[test]
     fn tray_menu_orders_show_toggle_exit_and_labels_the_next_action() {
         for (next, label) in [
