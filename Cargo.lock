@@ -195,7 +195,7 @@ dependencies = [
 
 [[package]]
 name = "typing-windows"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "typing-core",
  "typing-host",

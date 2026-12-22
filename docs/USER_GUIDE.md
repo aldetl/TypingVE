@@ -6,7 +6,7 @@ TypingVE lets you navigate and edit in the foreground application using configur
 
 ### Microsoft Store edition
 
-Install TypingVE from Microsoft Store, quit any portable copy, then open TypingVE from Start or the Store. The main window opens on Mapping Profile. Opening it again shows the existing window without restarting keyboard handling. Closing or minimizing hides it in the tray; use tray **Exit** to quit. Sign-in startup stays hidden.
+Install TypingVE from Microsoft Store, quit any portable copy, then open TypingVE from Start or the Store. The main window opens on Mapping. Opening it again shows the existing window without restarting keyboard handling. Closing or minimizing hides it in the tray; use tray **Exit** to quit. Sign-in startup stays hidden.
 
 The first launch creates editable defaults in `%LOCALAPPDATA%\Packages\<package-family>\LocalCache\typing\`. Windows assigns the package family. This folder holds `configuration.ini`, `profiles`, `language.txt`, `window-size.txt`, and diagnostic logs. Updates preserve existing data. LocalCache is excluded from Windows app-data backup/restore; copy your configuration and profiles outside package app data before uninstalling or resetting the app. Use **Import** to copy portable mappings. Portable preferences and startup registration are not migrated. Installed resources are read-only; portable command-line path overrides are unavailable.
 
@@ -29,7 +29,7 @@ Run Setup again to maintain an existing installation. Choose **Upgrade** for a n
 5. With the default profile, tap and release **Caps Lock** or **Left Alt** alone to enter command mode. Press **I**, **J**, **K**, or **L** to move up, left, down, or right.
 6. Tap a mode key again, or press **G**, to leave command mode and resume ordinary typing. Automatic mode exit after inactivity is also enabled by default.
 
-The examples below use the bundled Default profile. Use **Mapping Profile** to inspect or edit your profile. The main tabs are **Mapping Profile**, **Event diagnostics**, **Settings**, and **Help**, in that order.
+The examples below use the bundled Default profile. Use **Mapping** to inspect or edit your profile. The Windows main tabs are **Mapping**, **Event**, **State**, **Settings**, and **Help**, in that order.
 
 ## Enable, disable, and exit
 
@@ -96,7 +96,7 @@ The mapping editor's **Caps Lock** action supplies the capitalization toggle (`C
 
 ## Customize mappings
 
-Open the main window and select **Mapping Profile**. A profile is an independent `.typing.ini` file containing mode keys, command-mode mappings, and hotkeys.
+Open the main window and select **Mapping**. A profile is an independent `.typing.ini` file containing mode keys, command-mode mappings, and hotkeys.
 
 ### Edit and activate a profile
 
@@ -109,7 +109,7 @@ Click a **Type**, **Trigger**, or **Action** heading to sort the mappings by its
 
 Use the **Enabled** checkbox in the table or Add/Edit dialog to keep a mapping in the profile while turning it off. New mappings start enabled. Disabled mappings retain their trigger and action but do not handle keys; disabling a Mode key also stops it entering command mode. Save persists the state, and **Set as active** applies it. Copy and Import preserve disabled mappings. Profiles using disabled mappings are saved as format version 2, which older clients cannot open.
 
-The page shows active and edited names without paths, and distinguishes unsaved changes, saved inactive files, and active saved revisions. If activation of a saved active-profile revision fails, use **Set as active** to retry. Shortcut recording preserves left/right modifiers and captures the global toggle without executing it.
+The page shows active and edited names without paths, and distinguishes unsaved changes, saved inactive files, and active saved revisions. If activation of a saved active-profile revision fails, use **Set as active** to retry. Keyboard processing stays the same while using TypingVE’s pages, dialogs and recording controls as it does in other applications. Mode keys, mappings and the enable/disable shortcut remain active. Recording preserves left/right modifiers and captures the key messages delivered after normal processing, including mapped output. Disable TypingVE explicitly if you need to enter or record a key that an active mapping consumes.
 
 ### Manage profiles
 
@@ -178,6 +178,16 @@ Each option displays its own error. Failed saves restore the confirmed settings.
 
 ## Troubleshoot
 
+### Inspect keyboard state on Windows
+
+Open **State** to compare **System held** with **App held**, the keys TypingVE remembers for command recognition. The table includes keys Windows reports Down and system/app mismatches. **Match** shows Match, Mismatch or Unknown. A difference can occur during output or while observations change; it does not by itself identify a missed event.
+
+The top of the page separately shows Typing/Command mode and the configured mode keys' gesture state. Mode-key taps and mappings work normally while inspecting this tab.
+
+Choose **Freeze** before intervening; **Resume** returns to the current sample. **Reset state** preserves your profile, drafts, settings and Enabled/Disabled choice, completes output cleanup, and resets transient interpretation to Typing mode. Genuinely held keys remain held. Use **View** to compare the before/after samples. Reset is unavailable during profile activation, another transition, desktop unavailability or Exit.
+
+Live sampling runs only while this tab is visible and foreground. Snapshots stay in memory until exit; Reset does not change the clipboard or write key-state snapshots to logs.
+
 Check these conditions if TypingVE does not behave as expected:
 
 | Symptom | What to check |
@@ -186,9 +196,9 @@ Check these conditions if TypingVE does not behave as expected:
 | Command keys type letters | Check that TypingVE is enabled, enter command mode, and check the active profile. Automatic mode exit may have returned you to ordinary typing. |
 | Saved mappings do not take effect | Choose the profile for editing, then use **Set as active** to apply it. Saving alone does not change running mappings. Use Set as active again to retry a failed activation. |
 | Startup reports an invalid application configuration | Correct the file at the reported path, then restart. TypingVE exits before starting keyboard handling and leaves the file unchanged. |
-| Startup opens profile recovery | Select a valid profile in Mapping Profile, or create and save one, then use Set as active. Commands remain unavailable until recovery succeeds. |
+| Startup opens profile recovery | Select a valid profile in Mapping, or create and save one, then use Set as active. Commands remain unavailable until recovery succeeds. |
 | The global toggle cannot be registered | Quit another TypingVE or Aldetl instance using that shortcut, or record a different shortcut in Settings. |
 | Closing the window does not stop TypingVE | Use **Disable** to stop command recognition or tray **Exit** to quit. |
 
-The **Event diagnostics** tab shows keyboard input events. Use **Show keyboard events** to control the display. The keyboard event table fills the available space.
+The **Event** tab shows keyboard input events. Use **Show keyboard events** to control the display. The keyboard event table fills the available space.
 Use **Clear** beside the checkbox to empty the displayed history without changing keyboard capture or the checkbox.

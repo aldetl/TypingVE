@@ -756,8 +756,6 @@ pub(super) fn show(owner: HWND) -> Result<(), Message> {
     }
     layout(window, true);
     dialog.start(window);
-    let shared = SHARED.get().unwrap();
-    let previous = shared.editor_active.swap(true, Ordering::SeqCst);
     let focus = unsafe { GetFocus() };
     unsafe {
         EnableWindow(owner, 0);
@@ -785,7 +783,6 @@ pub(super) fn show(owner: HWND) -> Result<(), Message> {
         }
     }
     dialog.cancelled.store(true, Ordering::SeqCst);
-    shared.editor_active.store(previous, Ordering::SeqCst);
     unsafe {
         KillTimer(window, 1);
         SetWindowLongPtrW(window, GWLP_USERDATA, 0);

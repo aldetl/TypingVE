@@ -67,7 +67,7 @@ TypingVE starts enabled in the notification area. Right-click its tray icon for
 Show Window, one Enable/Disable toggle, and Exit, in that order.
 Double-click toggles enabled state.
 Closing or minimizing the main window hides it; use tray Exit to quit.
-Mapping Profile, Event diagnostics, Settings, and Help use native controls, in that tab order.
+Mapping, Event, State, Settings, and Help use native controls, in that tab order.
 In Settings, check Start with Windows to launch TypingVE in the tray at sign-in for
 the current user. Uncheck it to cancel automatic startup. Changes apply immediately.
 After moving the portable folder, enable this option again from the new location.
@@ -79,9 +79,9 @@ See USER_GUIDE.md for setup, everyday use, profiles, and troubleshooting.
 
 Default configuration: Ctrl+U toggles TypingVE, Caps Lock or Left Alt alone toggles
 command mode. In command mode I/J/K/L move up/left/down/right; see the
-Mapping Profile page for other commands. Quit an older Aldetl/TypingVE instance using the same
+Mapping page for other commands. Quit an older Aldetl/TypingVE instance using the same
 global hotkey before running this copy. Edit and save independent mapping
-profiles in Mapping Profile, or import legacy INI mappings. The Profile dropdown opens a saved profile for editing. Save only writes it; Set as active saves pending edits and explicitly applies the displayed profile.
+profiles in Mapping, or import legacy INI mappings. The Profile dropdown opens a saved profile for editing. Save only writes it; Set as active saves pending edits and explicitly applies the displayed profile.
 Only names from this app's profiles directory are listed, without recursion.
 New/Copy/Import drafts save there. Save As can save anywhere; external files stay
 out of the list. Rename changes a display name; Delete confirms an inactive
@@ -101,7 +101,7 @@ directory fallbacks are used if LOCALAPPDATA is unavailable. The program does
 not store these files in this extracted folder. Diagnostic file logging runs
 automatically in the background, appending across launches with 1 MiB files
 and up to three archives. Logging failures are silently ignored; messages may
-be dropped while busy or at exit. Event diagnostics shows keyboard events in a
+be dropped while busy or at exit. Event shows keyboard events in a
 table that fills the available space.
 
 This build contains Rust shared host logic, native Win32 controls, and InputSim.
@@ -118,6 +118,13 @@ component license files and Rust notices are under licenses.
 "@ | Set-Content -LiteralPath (Join-Path $package 'README.txt') -Encoding utf8
 
     Copy-TypingWindowsLicenses -ProjectRoot $projectRoot -Destination $licenses -InputSimManifest $manifest -InputSimVersion $inputSimVersion -Target $triple -Legacy:$legacy
+    # Dependency archives may carry pre-1980 timestamps. Adjust only staged
+    # metadata to ZIP's supported range, preserving source files and bytes.
+    foreach ($file in Get-ChildItem -LiteralPath $package -Recurse -File) {
+        if ($file.LastWriteTime.Year -lt 1980 -or $file.LastWriteTime.Year -gt 2107) {
+            $file.LastWriteTime = [datetime]'1980-01-02T00:00:00'
+        }
+    }
     $inventory = @(Get-ChildItem -LiteralPath $package -Recurse -File | Sort-Object FullName | ForEach-Object {
         [ordered]@{ path = $_.FullName.Substring($package.Length + 1).Replace('\', '/');
             bytes = $_.Length; sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash }

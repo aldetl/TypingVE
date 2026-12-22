@@ -253,7 +253,7 @@ int wmain(int argc,wchar_t **argv) {
     CHECK(PostMessageW(client,WM_COMMAND,1004,0));CHECK(visible(1));
     CHECK(tray_recreation());
     CHECK(GetClientRect(client,&rect));CHECK(rect.right>=300&&rect.bottom>=200);
-    CHECK(GetDlgItem(client,2000)!=NULL);CHECK(SendMessageW(GetDlgItem(client,2000),TCM_GETITEMCOUNT,0,0)==4);
+    CHECK(GetDlgItem(client,2000)!=NULL);CHECK(SendMessageW(GetDlgItem(client,2000),TCM_GETITEMCOUNT,0,0)==5);
     CHECK(FindWindowExW(client,NULL,L"STATIC",NULL)==NULL);
     CHECK(page(L"Command")==NULL);
     about=GetDlgItem(page(L"Help"),2007);open_guide=GetDlgItem(page(L"Help"),2012);
@@ -276,7 +276,7 @@ int wmain(int argc,wchar_t **argv) {
         SendMessageW(introduction,EM_SETSEL,0,-1);
         CHECK(HIWORD(SendMessageW(introduction,EM_GETSEL,0,0))==(WORD)wcslen(content));
         SendMessageW(introduction,EM_SETSEL,0,0);}
-    CHECK(page(L"Help")&&page(L"Event diagnostics")&&page(L"Settings")&&page(L"Mapping Profile"));
+    CHECK(page(L"Help")&&page(L"Event")&&page(L"Settings")&&page(L"Mapping"));
     {HWND checkbox=GetDlgItem(page(L"Settings"),2019);wchar_t label[128];
         CHECK(checkbox&&GetWindowTextW(checkbox,label,128)>0);
         CHECK(wcscmp(label,L"Start with &Windows")==0);
@@ -289,12 +289,12 @@ int wmain(int argc,wchar_t **argv) {
         CHECK(GetDlgItem(settings,2030)&&GetDlgItem(settings,2032)&&GetDlgItem(settings,2035));
     }
     CHECK(page(L"Hook diagnostics")==NULL);
-    CHECK(GetDlgItem(page(L"Event diagnostics"),2005)&&GetDlgItem(page(L"Event diagnostics"),2018));CHECK(GetDlgItem(page(L"Event diagnostics"),2003)==NULL&&GetDlgItem(page(L"Event diagnostics"),2004)==NULL&&GetDlgItem(page(L"Event diagnostics"),2006)==NULL);CHECK(FindWindowExW(page(L"Event diagnostics"),NULL,L"SysListView32",NULL)!=NULL);
+    CHECK(GetDlgItem(page(L"Event"),2005)&&GetDlgItem(page(L"Event"),2018));CHECK(GetDlgItem(page(L"Event"),2003)==NULL&&GetDlgItem(page(L"Event"),2004)==NULL&&GetDlgItem(page(L"Event"),2006)==NULL);CHECK(FindWindowExW(page(L"Event"),NULL,L"SysListView32",NULL)!=NULL);
     CHECK(FindWindowExW(page(L"Help"),NULL,L"SysListView32",NULL)==NULL);
     CHECK(FindWindowExW(page(L"Help"),NULL,L"EDIT",NULL)==GetDlgItem(page(L"Help"),2023));
     CHECK(FindWindowExW(page(L"Help"),GetDlgItem(page(L"Help"),2023),L"EDIT",NULL)==introduction);
     {
-        const wchar_t *titles[]={L"Mapping Profile",L"Event diagnostics",L"Settings",L"Help"};
+        const wchar_t *titles[]={L"Mapping",L"Event",L"State",L"Settings",L"Help"};
         HWND tabs=GetDlgItem(client,2000);
         CHECK((GetWindowLongW(tabs,GWL_STYLE)&TCS_OWNERDRAWFIXED)!=0);
         {LOGFONTW tab_font={0};HFONT font=(HFONT)SendMessageW(tabs,WM_GETFONT,0,0);
@@ -306,7 +306,7 @@ int wmain(int argc,wchar_t **argv) {
             if(i+1<ARRAYSIZE(titles)){SendMessageW(tabs,WM_KEYDOWN,VK_RIGHT,0);pump(30);}
         }
     }
-    puts("PASS Mapping Profile/Event diagnostics/Settings/Help order, startup checkbox, and short introduction");fflush(stdout);
+    puts("PASS Mapping/Event/State/Settings/Help order, startup checkbox, and short introduction");fflush(stdout);
     {HWND help=page(L"Help"),picture=GetDlgItem(help,2024);RECT original,wide,narrow,button,viewport;
         CHECK(GetWindowRect(client,&original)&&GetWindowRect(picture,&wide));
         CHECK(SetWindowPos(client,NULL,0,0,MulDiv(360,(int)GetDpiForWindow(client),96),original.bottom-original.top,SWP_NOMOVE|SWP_NOZORDER));

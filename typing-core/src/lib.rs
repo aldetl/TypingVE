@@ -39,7 +39,7 @@ pub use navigation::{Navigation, NavigationAction};
 
 pub use config::{Binding, BindingGroup, Command, Config, ConfigError, validate_binding};
 pub use engine::{
-    Action, Core, CoreError, Decision, Direction, Execution, HostControl, KeyEvent, LocalDateTime,
-    Outcome, Request,
+    Action, Core, CoreError, Decision, Direction, Execution, HostControl, KeyEvent, KeyboardState,
+    LocalDateTime, Outcome, Request,
 };
 pub use keys::{Chord, Key, KeyParseError, Modifiers};

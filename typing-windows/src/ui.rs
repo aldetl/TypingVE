@@ -13,6 +13,8 @@ mod about;
 #[path = "guide_ui.rs"]
 mod guide;
 pub use about::show as show_about;
+#[path = "keyboard_state.rs"]
+pub(crate) mod keyboard_state;
 #[path = "movement_picture.rs"]
 mod movement_picture;
 #[path = "profile_ui.rs"]
@@ -147,16 +149,18 @@ const LEFT_DOWN: usize = 2010;
 const TIMER: usize = 1;
 const BINDINGS_PAGE: usize = 0;
 const EVENTS_PAGE: usize = 1;
-const SETTINGS_PAGE: usize = 2;
-const HELP_PAGE: usize = 3;
+const KEYBOARD_STATE_PAGE: usize = 2;
+const SETTINGS_PAGE: usize = 3;
+const HELP_PAGE: usize = 4;
 const LANGUAGE: usize = 2020;
 const LANGUAGE_LABEL: usize = 2021;
 const LANGUAGE_ERROR: usize = 2022;
 
-fn tab_titles() -> [Message; 4] {
+fn tab_titles() -> [Message; 5] {
     [
-        msg!("ui.mapping_profile", "Mapping Profile"),
-        msg!("ui.event_diagnostics", "Event diagnostics"),
+        msg!("ui.mapping_profile", "Mapping"),
+        msg!("ui.event_diagnostics", "Event"),
+        msg!("keyboard.tab", "State"),
         msg!("ui.settings", "Settings"),
         msg!("ui.help", "Help"),
     ]
@@ -186,6 +190,68 @@ struct Page {
     scroll: i32,
     total: i32,
 }
+impl Page {
+    fn scroll_to(&mut self, next: i32) {
+        let mut viewport: RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetClientRect(self.window, &mut viewport) };
+        let next = next.clamp(0, (self.total - viewport.bottom).max(0));
+        let offset = self.scroll - next;
+        if offset == 0 {
+            return;
+        }
+        // Scroll coordinates, not layout. Remeasuring native Edit controls and
+        // repainting the whole page on each thumb movement causes flicker.
+        // Move every child, including controls partly outside the viewport;
+        // ScrollWindowEx's SW_SCROLLCHILDREN does not handle those correctly.
+        let positions: Vec<_> = self
+            .controls
+            .iter()
+            .map(|&window| {
+                let mut bounds: RECT = unsafe { std::mem::zeroed() };
+                unsafe { GetWindowRect(window, &mut bounds) };
+                let mut point = POINT {
+                    x: bounds.left,
+                    y: bounds.top,
+                };
+                unsafe { MapWindowPoints(0, self.window, &mut point, 1) };
+                (window, point)
+            })
+            .collect();
+        unsafe {
+            let mut batch = BeginDeferWindowPos(positions.len() as i32);
+            for (window, point) in positions {
+                if batch == 0 {
+                    break;
+                }
+                batch = DeferWindowPos(
+                    batch,
+                    window,
+                    0,
+                    point.x,
+                    point.y + offset,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                );
+            }
+            if batch == 0 || EndDeferWindowPos(batch) == 0 {
+                logging::error(
+                    "ui",
+                    format_args!("scroll controls failed: Windows error {}", GetLastError()),
+                );
+                return;
+            }
+            self.scroll = next;
+            let info = SCROLLINFO {
+                cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+                fMask: SIF_POS,
+                nPos: next,
+                ..std::mem::zeroed()
+            };
+            SetScrollInfo(self.window, SB_VERT, &info, 1);
+        }
+    }
+}
 struct Overlay {
     window: HWND,
     state: u8,
@@ -210,6 +276,7 @@ struct Desktop {
     changing: bool,
     feedback: Feedback,
     settings: settings::Settings,
+    keyboard_state: keyboard_state::KeyboardPage,
     overlay: Overlay,
     icons: [HICON; 3],
     icon: Option<usize>,
@@ -686,6 +753,10 @@ pub fn initialize(
     pages[SETTINGS_PAGE]
         .controls
         .extend(settings.controls.iter().copied());
+    let keyboard_state = keyboard_state::KeyboardPage::new(pages[KEYBOARD_STATE_PAGE].window)?;
+    pages[KEYBOARD_STATE_PAGE]
+        .controls
+        .extend(keyboard_state.controls.iter().copied());
     let saved_size = std::fs::read_to_string(&preference)
         .ok()
         .and_then(|s| WindowSize::parse(&s));
@@ -708,6 +779,7 @@ pub fn initialize(
         changing: false,
         feedback,
         settings,
+        keyboard_state,
         overlay: Overlay {
             window: overlay,
             state: 0,
@@ -818,6 +890,7 @@ impl Desktop {
     fn finish_language_change(&mut self, changed: bool) {
         let focus = unsafe { GetFocus() };
         if changed {
+            self.keyboard_state.language_changed();
             language::set_caption(
                 self.overlay.window,
                 &msg!("ui.cursor_feedback", "TypingVE cursor feedback"),
@@ -1234,10 +1307,6 @@ impl Desktop {
             self.refresh_startup();
             self.refresh_languages(true);
         }
-        SHARED.get().unwrap().editor_active.store(
-            matches!(self.selected, BINDINGS_PAGE | SETTINGS_PAGE | HELP_PAGE),
-            Ordering::SeqCst,
-        );
         if self.first_show {
             self.changing = true;
             let size = self.normal_size.physical(self.dpi);
@@ -1455,6 +1524,8 @@ impl Desktop {
             y += height + gap;
         } else if index == BINDINGS_PAGE {
             (positions, y) = profiles::layout(page, width, unit, gap);
+        } else if index == KEYBOARD_STATE_PAGE {
+            (positions, y) = self.keyboard_state.layout(width, rect.bottom, unit, gap);
         } else if index == SETTINGS_PAGE {
             let label = page.controls[2];
             let combo = page.controls[3];
@@ -1625,7 +1696,10 @@ impl Desktop {
         if index == BINDINGS_PAGE {
             profiles::fit_mapping_columns(page.controls[14]);
         }
-        if [HELP_PAGE, SETTINGS_PAGE, BINDINGS_PAGE].contains(&index) {
+        if index == KEYBOARD_STATE_PAGE {
+            self.keyboard_state.fit_columns();
+        }
+        if [HELP_PAGE, SETTINGS_PAGE, BINDINGS_PAGE, KEYBOARD_STATE_PAGE].contains(&index) {
             // Measuring changes the Edit bounds without painting. Repaint the
             // exposed parent area too, so its old background cannot remain
             // behind or below the buttons after the text shrinks.
@@ -1663,6 +1737,12 @@ impl Desktop {
     fn tick(&mut self) {
         self.settings
             .tick(self.window, self.selected == SETTINGS_PAGE);
+        let state_active = self.selected == KEYBOARD_STATE_PAGE
+            && unsafe { IsWindowVisible(self.window) } != 0
+            && unsafe { GetForegroundWindow() } == self.window;
+        if self.keyboard_state.tick(state_active) {
+            self.layout_page(KEYBOARD_STATE_PAGE);
+        }
         let shared = SHARED.get().unwrap();
         let (icon, feedback) = {
             let state = shared.state.lock().unwrap();
@@ -2080,6 +2160,17 @@ pub fn message(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<LRESU
                 ui.layout_page(SETTINGS_PAGE);
                 Some(0)
             }
+            WM_COMMAND
+                if ui.keyboard_state.action(
+                    w & 0xffff,
+                    w >> 16,
+                    ui.selected == KEYBOARD_STATE_PAGE
+                        && unsafe { GetForegroundWindow() } == ui.window,
+                ) =>
+            {
+                ui.layout_page(KEYBOARD_STATE_PAGE);
+                Some(0)
+            }
             WM_COMMAND if [SHIFT_DOWN, SHIFT_UP, LEFT_DOWN].contains(&(w & 0xffff)) => {
                 let action = match w & 0xffff {
                     SHIFT_DOWN => DiagnosticOutput::Down(Key::RIGHT_SHIFT),
@@ -2106,10 +2197,6 @@ pub fn message(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<LRESU
                         ui.refresh_startup();
                         ui.refresh_languages(true);
                     }
-                    SHARED.get().unwrap().editor_active.store(
-                        matches!(ui.selected, BINDINGS_PAGE | SETTINGS_PAGE | HELP_PAGE),
-                        Ordering::SeqCst,
-                    );
                     ui.layout();
                     Some(0)
                 } else {
@@ -2220,21 +2307,28 @@ pub fn message(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<LRESU
                 Some(1)
             }
             WM_WTSSESSION_CHANGE => {
-                match w as u32 {
+                let new_cycle = match w as u32 {
                     WTS_SESSION_LOCK | WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT => {
-                        ui.pause_reasons |= 2
+                        ui.pause_reasons |= 2;
+                        false
                     }
                     WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT => {
-                        ui.pause_reasons &= !2
+                        ui.pause_reasons &= !2;
+                        true
                     }
-                    _ => {}
-                }
+                    _ => false,
+                };
                 if desktop_ready() {
                     ui.pause_reasons &= !4;
                 } else {
                     ui.pause_reasons |= 4;
                 }
-                SHARED.get().unwrap().pause(ui.pause_reasons != 0);
+                // A return notification is also a discontinuity when the
+                // corresponding lock/disconnect was not observed.
+                SHARED
+                    .get()
+                    .unwrap()
+                    .recover(ui.pause_reasons != 0, new_cycle);
                 Some(0)
             }
             WM_DESKTOP => {
@@ -2243,7 +2337,10 @@ pub fn message(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<LRESU
                 } else {
                     ui.pause_reasons |= 4;
                 }
-                SHARED.get().unwrap().pause(ui.pause_reasons != 0);
+                // Deferred away/back notifications may both observe the
+                // available desktop. Still retire the old input baseline;
+                // the host coalesces notifications while recovery is pending.
+                SHARED.get().unwrap().recover(ui.pause_reasons != 0, true);
                 Some(0)
             }
             _ => None,
@@ -2298,8 +2395,7 @@ unsafe extern "system" fn page_proc(window: HWND, message: u32, w: WPARAM, l: LP
                         _ => page.scroll,
                     }
                 };
-                page.scroll = next.clamp(0, (page.total - info.nPage as i32).max(0));
-                ui.layout_page(index);
+                page.scroll_to(next);
             }
         });
         return 0;
@@ -2354,4 +2450,88 @@ pub fn translate_dialog(message: &MSG) -> bool {
     window != 0
         && unsafe { IsWindowVisible(window) } != 0
         && unsafe { IsDialogMessageW(window, message) } != 0
+}
+
+#[cfg(test)]
+mod scroll_tests {
+    use super::*;
+
+    #[test]
+    fn scroll_preserves_wrapping_selection_and_offscreen_control_geometry() {
+        unsafe {
+            let parent = CreateWindowExW(
+                0,
+                wide("STATIC").as_ptr(),
+                std::ptr::null(),
+                WS_POPUP | WS_VSCROLL,
+                0,
+                0,
+                240,
+                120,
+                0,
+                0,
+                0,
+                std::ptr::null(),
+            );
+            assert_ne!(parent, 0);
+            let edit = CreateWindowExW(
+                0,
+                wide("EDIT").as_ptr(),
+                wide("Wrapped observation text with several words and lines.").as_ptr(),
+                WS_CHILD | WS_BORDER | ES_MULTILINE as u32,
+                12,
+                20,
+                140,
+                60,
+                parent,
+                0,
+                0,
+                std::ptr::null(),
+            );
+            let below = CreateWindowExW(
+                0,
+                wide("STATIC").as_ptr(),
+                wide("Mode state").as_ptr(),
+                WS_CHILD | WS_BORDER,
+                12,
+                170,
+                140,
+                45,
+                parent,
+                0,
+                0,
+                std::ptr::null(),
+            );
+            assert_ne!(edit, 0);
+            assert_ne!(below, 0);
+            let bounds = |window| {
+                let mut rect: RECT = std::mem::zeroed();
+                assert_ne!(GetWindowRect(window, &mut rect), 0);
+                rect
+            };
+            let original = [bounds(edit), bounds(below)];
+            let lines = SendMessageW(edit, EM_GETLINECOUNT, 0, 0);
+            SendMessageW(edit, EM_SETSEL, 3, 9);
+            let mut page = Page {
+                window: parent,
+                controls: vec![edit, below],
+                scroll: 0,
+                total: 500,
+            };
+            for next in [80, 160, 160, 0, 100_000, 0] {
+                page.scroll_to(next);
+                for (index, window) in [edit, below].into_iter().enumerate() {
+                    let current = bounds(window);
+                    assert_eq!(current.left, original[index].left);
+                    assert_eq!(current.right, original[index].right);
+                    assert_eq!(current.top, original[index].top - page.scroll);
+                    assert_eq!(current.bottom, original[index].bottom - page.scroll);
+                }
+                assert_eq!(SendMessageW(edit, EM_GETLINECOUNT, 0, 0), lines);
+                assert_eq!(SendMessageW(edit, EM_GETSEL, 0, 0), 3 | (9 << 16));
+                assert_eq!(page.total, 500);
+            }
+            DestroyWindow(parent);
+        }
+    }
 }

@@ -471,47 +471,28 @@ impl Settings {
         state.profiles.application = next;
         Ok(())
     }
-    fn start_recording(&mut self, owner: HWND) {
-        let shared = SHARED.get().unwrap();
-        let native_required = shared.state.lock().unwrap().hotkeys.native_required;
-        shared.settings_recording.store(true, Ordering::SeqCst);
-        match configure_hotkey(owner, shared, native_required) {
-            Err(error) => {
-                shared.settings_recording.store(false, Ordering::SeqCst);
-                self.error(SHORTCUT_ERROR, Err(error));
-            }
-            Ok(()) => {
-                shared.state.lock().unwrap().hotkeys.invalidate();
-                self.generation = shared.generation.load(Ordering::SeqCst);
-                self.recorder = Some(Recorder::default());
-                unsafe {
-                    SetFocus(self.get(RECORD));
-                }
-                language::set_caption(self.get(RECORD), &msg!("settings.cancel", "Cancel"));
-                language::set_caption(
-                    self.get(SHORTCUT_VALUE),
-                    &msg!(
-                        "settings.press",
-                        "Press and release a shortcut; Escape cancels."
-                    ),
-                );
-                self.error(SHORTCUT_ERROR, Ok(()));
-            }
+    fn start_recording(&mut self, _owner: HWND) {
+        self.generation = SHARED.get().unwrap().generation.load(Ordering::SeqCst);
+        self.recorder = Some(Recorder::default());
+        unsafe {
+            SetFocus(self.get(RECORD));
         }
+        language::set_caption(self.get(RECORD), &msg!("settings.cancel", "Cancel"));
+        language::set_caption(
+            self.get(SHORTCUT_VALUE),
+            &msg!(
+                "settings.press",
+                "Press and release a shortcut; Escape cancels."
+            ),
+        );
+        self.error(SHORTCUT_ERROR, Ok(()));
     }
     fn finish_recording(&mut self, owner: HWND, chord: Option<Result<Chord, Message>>) {
         self.recorder = None;
-        let shared = SHARED.get().unwrap();
-        shared.state.lock().unwrap().hotkeys.invalidate();
-        shared.settings_recording.store(false, Ordering::SeqCst);
-        let native_required = shared.state.lock().unwrap().hotkeys.native_required;
-        let result = configure_hotkey(owner, shared, native_required).and_then(|()| {
-            if let Some(chord) = chord {
-                self.set_shortcut(owner, Some(chord?))
-            } else {
-                Ok(())
-            }
-        });
+        let result = match chord {
+            Some(chord) => chord.and_then(|chord| self.set_shortcut(owner, Some(chord))),
+            None => Ok(()),
+        };
         self.error(SHORTCUT_ERROR, result);
         language::set_caption(self.get(RECORD), &msg!("settings.record", "Record…"));
         self.confirmed();

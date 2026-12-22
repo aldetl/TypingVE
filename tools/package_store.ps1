@@ -149,7 +149,7 @@ TypingVE $version - Windows x64 MSIX ($channel)
 
 Install through the Microsoft Store for a Store release. This unsigned package
 is not a sideload installer. Development layouts require separate registration.
-Explicit launch opens the existing Mapping Profile window. Closing/minimizing
+Explicit launch opens the existing Mapping window. Closing/minimizing
 hides it; use the tray's Exit action to quit. Only one installed instance runs
 per Windows user/package family. Quit the portable copy before switching.
 
@@ -161,7 +161,7 @@ LocalCache is excluded from Windows app-data backup/restore. Copy configuration
 and profiles outside package app data before uninstall/reset if needed.
 Use Import for portable mappings; no portable preferences or startup entries
 are automatically imported or changed. Optional file logging omits raw input
-and typed text; its failures do not stop the app. Event diagnostics is in memory.
+and typed text; its failures do not stop the app. Event history is held in memory.
 
 Start with Windows is opt-in in Settings and uses Windows' startup task. Windows
 Settings > Apps > Startup can disable it; TypingVE respects user/policy choices.

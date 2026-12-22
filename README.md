@@ -43,7 +43,7 @@ Extract the complete portable package into a folder. Keep `TypingVE.exe`, `input
 
 Use **Ctrl+U** to enable or disable TypingVE. Choose **Show Window** from the tray to open the mapping editor, event diagnostics, settings, and help. Closing the window hides it; choose tray **Exit** to quit.
 
-In **Mapping Profile**, **Save** writes a profile and **Set as active** applies it. **Import** brings in supported profiles or legacy configuration mappings without changing the source file. Review imported mappings before activating them. See the [user guide](docs/USER_GUIDE.md) for the full command list, profile management, preferences, and troubleshooting.
+In **Mapping**, **Save** writes a profile and **Set as active** applies it. **Import** brings in supported profiles or legacy configuration mappings without changing the source file. Review imported mappings before activating them. See the [user guide](docs/USER_GUIDE.md) for the full command list, profile management, preferences, and troubleshooting.
 
 Windows **Help > Check for Updates…** checks on request. Portable installations
 read the website's compatible releases; verified Store installations query
@@ -51,6 +51,8 @@ Microsoft Store. The result offers a release page or Store link and an explicit
 retry. TypingVE does not check in the background or install updates. Setup and
 portable editions use the website's published release information; Microsoft
 Store provides availability for the Store edition.
+
+On Windows, the main tabs are **Mapping**, **Event**, **State**, **Settings** and **Help**. State displays keyboard-state observations and provides **Freeze/Resume** and lifecycle-owned **Reset state** actions.
 
 ## Development
 
@@ -351,7 +353,7 @@ For Windows x86 with Windows 7 compatibility, use `nightly-2026-04-15`, `rust-sr
 
 `tools/package_installer.ps1` builds a portable ZIP and matching per-user Setup EXE for `-Architecture x64` or `x86`. Run `tools/provision_installer_compiler.ps1` once to provision the pinned Inno Setup 6.7.4 compiler, or supply its path with `-CompilerPath`; expected compiler/source hashes are in `packaging/windows/compiler.json`. Packaging remains offline except production code-signing timestamps. Candidate directories are preserved rather than overwritten.
 
-For the approved Windows 1.6.0 direct-release candidates, use `./tools/package_installer.ps1 -Architecture x64 -UnsignedRelease` (or `x86`). This mode verifies that Setup and the paired runtime binaries are Authenticode-unsigned and records the choice in both inventories. The app and installer use ordinary product/version branding; signing-state disclosure belongs in release/download documents.
+For the approved Windows 1.6.1 direct-release candidates, use `./tools/package_installer.ps1 -Architecture x64 -UnsignedRelease` (or `x86`). This mode verifies that Setup and the paired runtime binaries are Authenticode-unsigned and records the choice in both inventories. The app and installer use ordinary product/version branding; signing-state disclosure belongs in release/download documents.
 
 `-Development` remains a separate local-test mode, and the two switches are mutually exclusive. Without either switch, the existing certificate-backed mode requires `-CertificateThumbprint` for a valid CurrentUser code-signing identity and Windows SDK SignTool. No signing credential is needed for the approved unsigned direct release. Packaging alone establishes neither installation qualification, owner acceptance nor permission to publish.
 

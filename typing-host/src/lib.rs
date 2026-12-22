@@ -29,6 +29,20 @@ pub enum Work {
     Diagnostic(DiagnosticOutput),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResetOutcome {
+    Pending,
+    Succeeded,
+    Failed,
+    Superseded,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct KeyboardReset {
+    pub id: u64,
+    pub outcome: ResetOutcome,
+}
+
 pub struct Session {
     pub core: Core,
     pub queue: VecDeque<Work>,
@@ -40,6 +54,8 @@ pub struct Session {
     pub transitioning: bool,
     pub failed: bool,
     recovery_pending: bool,
+    pub keyboard_reset: Option<KeyboardReset>,
+    next_reset: u64,
 }
 
 impl Session {
@@ -55,12 +71,19 @@ impl Session {
             transitioning: false,
             failed: false,
             recovery_pending: false,
+            keyboard_reset: None,
+            next_reset: 0,
         }
     }
     /// Returns false after Quit; no later request may restart that lifetime.
     pub fn request(&mut self, next: Lifecycle) -> bool {
         if self.target == Lifecycle::Quit {
             return false;
+        }
+        if let Some(reset) = self.keyboard_reset.as_mut()
+            && reset.outcome == ResetOutcome::Pending
+        {
+            reset.outcome = ResetOutcome::Superseded;
         }
         self.recovery_pending = false;
         if next != Lifecycle::Pause {
@@ -80,6 +103,42 @@ impl Session {
             Lifecycle::Disable
         } else {
             Lifecycle::Enable
+        }
+    }
+    /// Native readiness and profile/recording gates are checked by the adapter.
+    /// Select the target here, under the same serialization as lifecycle intent.
+    pub fn request_keyboard_reset(&mut self) -> Option<u64> {
+        if self.paused
+            || self.transitioning
+            || self.desired.is_some()
+            || self.target == Lifecycle::Quit
+            || self
+                .keyboard_reset
+                .is_some_and(|r| r.outcome == ResetOutcome::Pending)
+        {
+            return None;
+        }
+        if !self.request(self.target) {
+            return None;
+        }
+        self.next_reset += 1;
+        let id = self.next_reset;
+        self.keyboard_reset = Some(KeyboardReset {
+            id,
+            outcome: ResetOutcome::Pending,
+        });
+        Some(id)
+    }
+    pub fn finish_keyboard_reset(&mut self, id: u64, failed: bool) {
+        if let Some(reset) = self.keyboard_reset.as_mut()
+            && reset.id == id
+            && reset.outcome == ResetOutcome::Pending
+        {
+            reset.outcome = if failed {
+                ResetOutcome::Failed
+            } else {
+                ResetOutcome::Succeeded
+            };
         }
     }
     pub fn set_paused(&mut self, paused: bool) -> bool {
@@ -515,5 +574,63 @@ mod tests {
         assert_eq!(WindowSize::parse(&size.encode()), Some(size));
         assert_eq!(size.physical(144).logical(144), size);
         assert_eq!(WindowSize::parse("-1,500"), None);
+    }
+
+    #[test]
+    fn manual_reset_keeps_target_correlates_results_and_later_intent_wins() {
+        for target in [Lifecycle::Enable, Lifecycle::Disable] {
+            let mut session = Session::new(Config::parse("").unwrap());
+            session.target = target;
+            let first = session.request_keyboard_reset().unwrap();
+            assert_eq!(session.target, target);
+            assert_eq!(session.take_transition(), Some(target));
+            assert!(session.request_keyboard_reset().is_none());
+            session.finish_transition(false);
+            session.finish_keyboard_reset(first + 1, false);
+            assert_eq!(
+                session.keyboard_reset.unwrap().outcome,
+                ResetOutcome::Pending
+            );
+            session.finish_keyboard_reset(first, true);
+            assert_eq!(
+                session.keyboard_reset.unwrap().outcome,
+                ResetOutcome::Failed
+            );
+            let second = session.request_keyboard_reset().unwrap();
+            session.request(Lifecycle::Disable);
+            session.finish_keyboard_reset(second, false);
+            assert_eq!(
+                session.keyboard_reset.unwrap().outcome,
+                ResetOutcome::Superseded
+            );
+            assert_eq!(session.target, Lifecycle::Disable);
+            session.request(Lifecycle::Quit);
+            assert!(session.request_keyboard_reset().is_none());
+        }
+    }
+
+    #[test]
+    fn reset_rejects_pauses_and_quit_supersedes_inflight_reset() {
+        let mut session = Session::new(Config::parse("").unwrap());
+        session.paused = true;
+        assert!(session.request_keyboard_reset().is_none());
+        session.paused = false;
+        session.request(Lifecycle::Enable);
+        assert!(session.request_keyboard_reset().is_none());
+        session.take_transition();
+        assert!(session.request_keyboard_reset().is_none());
+        session.finish_transition(false);
+        let id = session.request_keyboard_reset().unwrap();
+        session.take_transition();
+        session.request(Lifecycle::Quit);
+        session.finish_keyboard_reset(id, false);
+        assert_eq!(
+            session.keyboard_reset.unwrap().outcome,
+            ResetOutcome::Superseded
+        );
+        assert_eq!(session.target, Lifecycle::Quit);
+        assert!(!session.admission);
+        session.finish_transition(false);
+        assert_eq!(session.take_transition(), Some(Lifecycle::Quit));
     }
 }

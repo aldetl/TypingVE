@@ -81,7 +81,7 @@ int wmain(int argc,wchar_t **argv) {
     {HWND tabs=GetDlgItem(client,2000);NMHDR notification={0};notification.hwndFrom=tabs;notification.idFrom=2000;notification.code=TCN_SELCHANGE;
         void *remote=VirtualAllocEx(process.hProcess,NULL,sizeof(notification),MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE);SIZE_T copied=0;CHECK(remote);
         CHECK(WriteProcessMemory(process.hProcess,remote,&notification,sizeof(notification),&copied)&&copied==sizeof(notification));
-        SendMessageW(tabs,TCM_SETCURSEL,3,0);SendMessageW(client,WM_NOTIFY,2000,(LPARAM)remote);VirtualFreeEx(process.hProcess,remote,0,MEM_RELEASE);pump(100);}
+        SendMessageW(tabs,TCM_SETCURSEL,4,0);SendMessageW(client,WM_NOTIFY,2000,(LPARAM)remote);VirtualFreeEx(process.hProcess,remote,0,MEM_RELEASE);pump(100);}
     CHECK(open_result(button));
     if(live||published){ULONGLONG until=GetTickCount64()+12000;wchar_t text[4096]={0};
         do {SendMessageW(GetDlgItem(dialog,3100),WM_GETTEXT,ARRAYSIZE(text),(LPARAM)text);

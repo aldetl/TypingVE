@@ -34,8 +34,6 @@ thread_local! {
     static PROFILES: RefCell<Option<ProfileUi>> = const { RefCell::new(None) };
     #[cfg_attr(target_vendor = "win7", allow(clippy::missing_const_for_thread_local))]
     static DIALOG: RefCell<Option<EditDialog>> = const { RefCell::new(None) };
-    #[cfg_attr(target_vendor = "win7", allow(clippy::missing_const_for_thread_local))]
-    static RECORD_HOOK: std::cell::Cell<HHOOK> = const { std::cell::Cell::new(0) };
 }
 
 fn text(window: HWND) -> String {
@@ -351,8 +349,6 @@ fn name_prompt(
         );
     }
     layout_name_prompt(window, true);
-    let shared = SHARED.get().unwrap();
-    let previous = shared.editor_active.swap(true, Ordering::SeqCst);
     unsafe {
         EnableWindow(owner, 0);
         ShowWindow(window, SW_SHOW);
@@ -381,7 +377,6 @@ fn name_prompt(
             }
         }
     }
-    shared.editor_active.store(previous, Ordering::SeqCst);
     unsafe {
         SetWindowLongPtrW(window, GWLP_USERDATA, 0);
         DestroyWindow(window);
@@ -1662,11 +1657,6 @@ pub fn show_profile_recovery() {
             unsafe {
                 SendMessageW(ui.tabs, TCM_SETCURSEL, BINDINGS_PAGE, 0);
             }
-            SHARED
-                .get()
-                .unwrap()
-                .editor_active
-                .store(true, Ordering::SeqCst);
             ui.show();
         }
     });
@@ -1751,7 +1741,6 @@ pub fn message(_: HWND, message: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
         return Some(0);
     }
     if message == WM_TIMER && w == TIMER {
-        release_record_hook();
         if SHARED
             .get()
             .unwrap()
@@ -1869,66 +1858,25 @@ struct EditDialog {
     font: HFONT,
     scroll: i32,
     total: i32,
-    pending_record: Option<(usize, u64)>,
-}
-
-unsafe extern "system" fn recording_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
-    let handles = if code == HC_ACTION as i32 {
-        let event = unsafe { &*(l as *const KBDLLHOOKSTRUCT) };
-        let shared = SHARED.get().unwrap();
-        let mut state = shared.state.lock().unwrap();
-        if state.recorder.is_some()
-            && unsafe { GetForegroundWindow() }
-                != shared.record_owner.load(Ordering::SeqCst) as HWND
-        {
-            state.recorder = None;
-            shared.record_owner.store(0, Ordering::SeqCst);
-        }
-        state.recorder.is_some()
-            || normalize_native(event).is_some_and(|key| state.recorded_downs.contains(&key))
-    } else {
-        false
-    };
-    if handles {
-        unsafe { keyboard_hook(code, w, l) }
-    } else {
-        unsafe { CallNextHookEx(0, code, w, l) }
-    }
-}
-
-fn release_record_hook() {
-    let removable = {
-        let state = SHARED.get().unwrap().state.lock().unwrap();
-        state.recorder.is_none() && state.recorded_downs.is_empty()
-    };
-    if removable {
-        RECORD_HOOK.with(|hook| {
-            if hook.get() != 0 && unsafe { UnhookWindowsHookEx(hook.get()) } != 0 {
-                hook.set(0);
-            }
-        });
-    }
+    recorder: Option<Recorder>,
+    recording_generation: u64,
 }
 
 fn stop_recording() {
-    let shared = SHARED.get().unwrap();
-    shared.record_owner.store(0, Ordering::SeqCst);
-    shared.state.lock().unwrap().recorder = None;
     DIALOG.with(|cell| {
         if let Some(dialog) = cell.borrow_mut().as_mut() {
             dialog.target = 0;
-            dialog.pending_record = None;
+            dialog.recorder = None;
         }
     });
 }
 
 fn complete_recording() -> Result<(), Message> {
-    let shared = SHARED.get().unwrap();
-    let chord = {
-        let state = shared.state.lock().unwrap();
-        let recorder = state
-            .recorder
+    let chord = DIALOG.with(|cell| {
+        let holder = cell.borrow();
+        let recorder = holder
             .as_ref()
+            .and_then(|dialog| dialog.recorder.as_ref())
             .ok_or_else(|| msg!("profile_ui.recording_has_stopped", "Recording has stopped"))?;
         if !recorder.released() {
             return Err(msg!(
@@ -1944,8 +1892,8 @@ fn complete_recording() -> Result<(), Message> {
                 "profile_ui.no_valid_shortcut_was_recorded",
                 "No valid shortcut was recorded"
             )
-        })?
-    };
+        })
+    })?;
     let (target, parameter, action, status) = DIALOG.with(|cell| {
         let holder = cell.borrow();
         let dialog = holder.as_ref().unwrap();
@@ -2010,37 +1958,19 @@ fn dialog_action(id: usize) -> Result<(), Message> {
                 );
                 return Ok(());
             }
-            let shared = SHARED.get().unwrap();
-            if shared.record_owner.load(Ordering::SeqCst) != 0 {
-                return Err(msg!(
-                    "profile_ui.stop_the_current_recording_first",
-                    "Stop the current recording first"
-                ));
-            }
-            if !sample_baseline(|code| {
-                (unsafe { GetAsyncKeyState(code as i32) }) as u16 & 0x8000 != 0
-            })
-            .is_empty()
-            {
-                return Err(msg!(
-                    "profile_ui.release_all_keyboard_keys_before_recording",
-                    "Release all keyboard keys before recording"
-                ));
-            }
-            let target = shared.state.lock().unwrap().host.target;
-            shared.lifecycle(target);
-            let generation = shared.generation.load(Ordering::SeqCst);
             DIALOG.with(|cell| {
                 let mut holder = cell.borrow_mut();
                 let dialog = holder.as_mut().unwrap();
-                dialog.pending_record = Some((id, generation));
+                dialog.recorder = Some(Recorder::default());
+                dialog.recording_generation =
+                    SHARED.get().unwrap().generation.load(Ordering::SeqCst);
                 dialog.target = if id == RECORD_INPUT { input } else { parameter };
             });
             set_text(
                 status,
                 &msg!(
-                    "ui.preparing_recording_finishing_output_cleanup_release",
-                    "Preparing recording: finishing output cleanup. Release all keys and wait for Recording."
+                    "ui.recording_press_and_release_a_shortcut",
+                    "Recording. Press and release a shortcut to fill the field, or click Stop recording to keep its current value."
                 ),
             );
         }
@@ -2098,70 +2028,59 @@ fn dialog_action(id: usize) -> Result<(), Message> {
     Ok(())
 }
 
-fn prepare_recording() -> Result<(), Message> {
-    let pending = DIALOG.with(|cell| {
+fn recording_message(window: HWND, message: &MSG) -> bool {
+    let active = DIALOG.with(|cell| {
         cell.borrow()
             .as_ref()
-            .and_then(|dialog| dialog.pending_record)
+            .is_some_and(|dialog| dialog.recorder.is_some())
     });
-    if let Some((_, generation)) = pending {
-        let shared = SHARED.get().unwrap();
-        let (ready, failed) = {
-            let state = shared.state.lock().unwrap();
-            (
-                state.desired.is_none() && !state.transitioning && !state.processing,
-                state.failed,
-            )
-        };
-        if generation != shared.generation.load(Ordering::SeqCst) || failed {
-            stop_recording();
-            return Err(msg!(
-                "profile_ui.recording_cancelled_by_a_lifecycle_change",
-                "Recording cancelled by a lifecycle change or cleanup failure"
-            ));
-        }
-        if ready
-            && sample_baseline(|code| {
-                (unsafe { GetAsyncKeyState(code as i32) }) as u16 & 0x8000 != 0
-            })
-            .is_empty()
-        {
-            let no_hook = RECORD_HOOK.with(|hook| hook.get() == 0);
-            if no_hook {
-                let temporary_hook = unsafe {
-                    SetWindowsHookExW(
-                        WH_KEYBOARD_LL,
-                        Some(recording_hook),
-                        GetModuleHandleW(std::ptr::null()),
-                        0,
-                    )
-                };
-                if temporary_hook == 0 {
-                    return Err(last_error(&msg!(
-                        "windows.operation.start_shortcut_recording",
-                        "start shortcut recording"
-                    )));
-                }
-                RECORD_HOOK.with(|hook| hook.set(temporary_hook));
-            }
-            let (window, status) = DIALOG.with(|cell| {
-                let mut holder = cell.borrow_mut();
-                let dialog = holder.as_mut().unwrap();
-                dialog.pending_record = None;
-                (dialog.window, dialog.status)
-            });
-            shared.state.lock().unwrap().recorder = Some(Recorder::default());
-            shared.record_owner.store(window as u64, Ordering::SeqCst);
-            set_text(
-                status,
-                &msg!(
-                    "ui.recording_press_and_release_a_shortcut",
-                    "Recording. Press and release a shortcut to fill the field, or click Stop recording to keep its current value."
-                ),
-            );
-        }
+    if !active {
+        return false;
     }
-    Ok(())
+    let generation = SHARED.get().unwrap().generation.load(Ordering::SeqCst);
+    let current = DIALOG.with(|cell| cell.borrow().as_ref().unwrap().recording_generation);
+    if unsafe { GetForegroundWindow() } != window || generation != current {
+        stop_recording();
+        return false;
+    }
+    if ![WM_KEYDOWN, WM_SYSKEYDOWN, WM_KEYUP, WM_SYSKEYUP].contains(&message.message)
+        || (message.hwnd != window && unsafe { IsChild(window, message.hwnd) } == 0)
+    {
+        return false;
+    }
+    let down = matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN);
+    if down && message.lParam & (1 << 30) != 0 {
+        return true;
+    }
+    let event = KBDLLHOOKSTRUCT {
+        vkCode: message.wParam as u32,
+        scanCode: ((message.lParam >> 16) & 0xff) as u32,
+        flags: if message.lParam & (1 << 24) != 0 {
+            LLKHF_EXTENDED
+        } else {
+            0
+        },
+        time: 0,
+        dwExtraInfo: 0,
+    };
+    let completed = DIALOG.with(|cell| {
+        let mut holder = cell.borrow_mut();
+        let recorder = holder.as_mut().unwrap().recorder.as_mut().unwrap();
+        if let Some(key) = normalize_native(&event) {
+            recorder.input(key, down);
+        }
+        recorder.released() && (recorder.chord.is_some() || recorder.error.is_some())
+    });
+    if completed && let Err(error) = complete_recording() {
+        stop_recording();
+        DIALOG.with(|cell| {
+            if let Some(dialog) = cell.borrow().as_ref() {
+                set_text(dialog.status, &error);
+            }
+        });
+    }
+    layout_dialog(window);
+    true
 }
 
 fn layout_dialog(window: HWND) {
@@ -2437,48 +2356,18 @@ unsafe extern "system" fn dialog_proc(window: HWND, message: u32, w: WPARAM, l: 
             0
         }
         WM_TIMER => {
-            if let Err(error) = prepare_recording() {
-                stop_recording();
-                DIALOG.with(|cell| {
-                    if let Some(dialog) = cell.borrow().as_ref() {
-                        set_text(dialog.status, &error);
-                    }
-                });
-            }
-            let shared = SHARED.get().unwrap();
-            let completed = {
-                let state = shared.state.lock().unwrap();
-                state.recorder.as_ref().is_some_and(|recorder| {
-                    recorder.released() && (recorder.chord.is_some() || recorder.error.is_some())
+            let generation = SHARED.get().unwrap().generation.load(Ordering::SeqCst);
+            let cancel = DIALOG.with(|cell| {
+                cell.borrow().as_ref().is_some_and(|dialog| {
+                    dialog.recorder.is_some()
+                        && (dialog.recording_generation != generation
+                            || unsafe { GetForegroundWindow() } != window)
                 })
-            };
-            if shared.record_owner.load(Ordering::SeqCst) != 0
-                && unsafe { GetForegroundWindow() } != window
-            {
-                stop_recording();
-            }
-            if completed
-                && shared.record_owner.load(Ordering::SeqCst) != 0
-                && let Err(error) = complete_recording()
-            {
-                stop_recording();
-                DIALOG.with(|cell| {
-                    if let Some(dialog) = cell.borrow().as_ref() {
-                        set_text(dialog.status, &error);
-                    }
-                });
-            }
-            let cancelled = shared.state.lock().unwrap().recorder.is_none()
-                && DIALOG.with(|cell| {
-                    cell.borrow()
-                        .as_ref()
-                        .is_some_and(|dialog| dialog.target != 0 && dialog.pending_record.is_none())
-                });
-            if cancelled {
+            });
+            if cancel {
                 stop_recording();
             }
             layout_dialog(window);
-            release_record_hook();
             0
         }
         _ => unsafe { DefWindowProcW(window, message, w, l) },
@@ -2692,7 +2581,8 @@ fn edit_dialog(
             font,
             scroll: 0,
             total: 0,
-            pending_record: None,
+            recorder: None,
+            recording_generation: 0,
         })
     });
     layout_dialog(window);
@@ -2718,8 +2608,6 @@ fn edit_dialog(
             );
         }
     }
-    let shared = SHARED.get().unwrap();
-    let previous = shared.editor_active.swap(true, Ordering::SeqCst);
     unsafe {
         EnableWindow(owner, 0);
         ShowWindow(window, SW_SHOW);
@@ -2737,6 +2625,9 @@ fn edit_dialog(
                 }
             }
             break;
+        }
+        if recording_message(window, &message) {
+            continue;
         }
         if unsafe { IsDialogMessageW(window, &message) } == 0 {
             unsafe {
@@ -2773,7 +2664,6 @@ fn edit_dialog(
         }
     }
     stop_recording();
-    shared.editor_active.store(previous, Ordering::SeqCst);
     let dialog = DIALOG.with(|cell| cell.borrow_mut().take().unwrap());
     unsafe {
         KillTimer(window, WM_DIALOG_TICK);
@@ -2782,6 +2672,5 @@ fn edit_dialog(
         DeleteObject(dialog.font);
         SetForegroundWindow(owner);
     }
-    release_record_hook();
     Ok(dialog.result)
 }
