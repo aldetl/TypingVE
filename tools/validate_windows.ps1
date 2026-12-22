@@ -94,6 +94,16 @@ try {
         & (Join-Path $testTools 'native_ui.exe') $application $dll $configuration (Join-Path $projectRoot "target/native-ui-$Architecture.log") test |
             Tee-Object -FilePath "target/native-ui-$Architecture-live.log"
         if ($LASTEXITCODE -ne 0) { throw 'Native UI verification failed' }
+        $keyboardTestRoot = Join-Path $projectRoot ("target/keyboard-state-native-$Architecture-" + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path (Join-Path $keyboardTestRoot 'user/Typing') -Force | Out-Null
+        [IO.File]::WriteAllText((Join-Path $keyboardTestRoot 'user/Typing/language.txt'), "en`n")
+        $keyboardAppData = $env:LOCALAPPDATA
+        try {
+            $env:LOCALAPPDATA = Join-Path $keyboardTestRoot 'user'
+            & (Join-Path $testTools 'keyboard_state_ui.exe') $application $dll $keyboardTestRoot |
+                Tee-Object -FilePath (Join-Path $keyboardTestRoot 'native-results.log')
+            if ($LASTEXITCODE -ne 0) { throw 'Keyboard state verification requires an unlocked, available input desktop and passing checks' }
+        } finally { $env:LOCALAPPDATA = $keyboardAppData }
         $settingsTestRoot = Join-Path $projectRoot ("target/settings-native-$Architecture-" + [guid]::NewGuid().ToString('N'))
         New-Item -ItemType Directory -Path (Join-Path $settingsTestRoot 'user/Typing') -Force | Out-Null
         [IO.File]::WriteAllText((Join-Path $settingsTestRoot 'user/Typing/language.txt'), "en`n")

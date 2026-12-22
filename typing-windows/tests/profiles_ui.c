@@ -69,7 +69,7 @@ static HWND wait_window(const wchar_t *class_name) {
     return NULL;
 }
 static HWND page(void) { HWND next=NULL; while((next=FindWindowExW(client,next,L"TypingPage",NULL))!=NULL) {
-    wchar_t title[128];GetWindowTextW(next,title,128);if(wcscmp(title,L"Mapping Profile")==0)return next;
+    wchar_t title[128];GetWindowTextW(next,title,128);if(wcscmp(title,L"Mapping")==0)return next;
 } return NULL; }
 static int has_text(HWND window,const wchar_t *expected) { wchar_t buffer[8192];SendMessageW(window,WM_GETTEXT,ARRAYSIZE(buffer),(LPARAM)buffer);return wcsstr(buffer,expected)!=NULL; }
 static void set_value(HWND window,const wchar_t *value) {SendMessageW(window,WM_SETTEXT,0,(LPARAM)value);}
@@ -82,8 +82,8 @@ static int wait_text(HWND window,const wchar_t *expected) {
 }
 static int wait_letter(HWND window) {
     ULONGLONG until=GetTickCount64()+5000;wchar_t buffer[128]={0};
-    do {SendMessageW(window,WM_GETTEXT,ARRAYSIZE(buffer),(LPARAM)buffer);if(_wcsicmp(buffer,L"j")==0)return 1;pump(10);}while(GetTickCount64()<until);
-    fwprintf(stderr,L"INFO editor received '%s' while testing a key bound as an always-active hotkey\n",buffer);return 0;
+    do {SendMessageW(window,WM_GETTEXT,ARRAYSIZE(buffer),(LPARAM)buffer);if(_wcsicmp(buffer,L"b")==0)return 1;pump(10);}while(GetTickCount64()<until);
+    fwprintf(stderr,L"INFO editor received '%s' while testing ordinary unbound input\n",buffer);return 0;
 }
 static int dismissed(HWND window) { ULONGLONG until=GetTickCount64()+5000;while(IsWindow(window)&&GetTickCount64()<until)pump(10);if(IsWindow(window)){wchar_t title[256],cls[128];GetWindowTextW(window,title,256);GetClassNameW(window,cls,128);fwprintf(stderr,L"INFO undismissed window %p %s %s\n",(void*)window,cls,title);}return !IsWindow(window); }
 static int wait_enabled(HWND window) { ULONGLONG until=GetTickCount64()+5000;while(!IsWindowEnabled(window)&&GetTickCount64()<until)pump(10);return IsWindowEnabled(window); }
@@ -183,14 +183,14 @@ static int probe_j(int mapped) {
     else fputs("INFO probe J: controller could not acquire foreground focus; no input sent\n",stderr);
     DestroyWindow(edit);command(client,1004);pump(100);return ok;
 }
-static int chord_input(HWND dialog) {
-    INPUT events[6]={0};const WORD keys[]={VK_LCONTROL,VK_LSHIFT,VK_F11,VK_F11,VK_LSHIFT,VK_LCONTROL};
+static int chord_input(HWND dialog,WORD key) {
+    INPUT events[6]={0};const WORD keys[]={VK_LCONTROL,VK_LSHIFT,key,key,VK_LSHIFT,VK_LCONTROL};
     for(int i=0;i<6;i++){events[i].type=INPUT_KEYBOARD;events[i].ki.wVk=keys[i];if(i>=3)events[i].ki.dwFlags=KEYEVENTF_KEYUP;}
     SetForegroundWindow(dialog);pump(100);if(GetForegroundWindow()!=dialog)return 0;
     return SendInput(6,events,sizeof(INPUT))==6;
 }
 static int missed_release_recovery(HWND dialog,const wchar_t *target) {
-    INPUT key={0};key.type=INPUT_KEYBOARD;key.ki.wVk='J';
+    INPUT key={0};key.type=INPUT_KEYBOARD;key.ki.wVk='B';
     if(GetForegroundWindow()!=dialog||SendInput(1,&key,sizeof(key))!=1)return 0;
     PostMessageW(client,WM_POWERBROADCAST,PBT_APMSUSPEND,0);if(!wait_text(client,L"Paused"))return 0;
     key.ki.dwFlags=KEYEVENTF_KEYUP;
@@ -203,7 +203,10 @@ static int missed_release_recovery(HWND dialog,const wchar_t *target) {
        modeling a physical release missed during desktop loss. */
     if(SendInput(1,&key,sizeof(key))!=1)return 0;
     PostMessageW(client,WM_POWERBROADCAST,PBT_APMRESUMEAUTOMATIC,0);if(!wait_text(client,target))return 0;
-    INPUT typed[2]={0};typed[0].type=INPUT_KEYBOARD;typed[0].ki.wVk='J';typed[1]=typed[0];typed[1].ki.dwFlags=KEYEVENTF_KEYUP;
+    /* Delivered input may reach the edit when pause cancels local recording.
+       Start a fresh probe after the transition's queued messages have drained. */
+    pump(100);set_value(first_edit(dialog),L"");
+    INPUT typed[2]={0};typed[0].type=INPUT_KEYBOARD;typed[0].ki.wVk='B';typed[1]=typed[0];typed[1].ki.dwFlags=KEYEVENTF_KEYUP;
     return SendInput(2,typed,sizeof(INPUT))==2&&wait_letter(first_edit(dialog));
 }
 
@@ -301,7 +304,7 @@ int wmain(int argc,wchar_t **argv) {
     CHECK(wait_compact(GetDlgItem(binding_page,3002)));CHECK(wait_text(binding_page,L"Key mapping:"));
     {RECT table,add;CHECK(GetWindowRect(list,&table)&&GetWindowRect(GetDlgItem(binding_page,3007),&add));CHECK(add.bottom<=table.top);}
     puts("PASS name-only nonrecursive profile dropdown, seven actions, active deletion protection, and compact mapping layout");fflush(stdout);
-    if(argc==5&&wcscmp(argv[4],L"--inspect")==0){puts("INFO inspect Mapping Profile; close the client window to finish");fflush(stdout);ULONGLONG until=GetTickCount64()+180000;while(IsWindowVisible(client)&&GetTickCount64()<until&&WaitForSingleObject(process,0)==WAIT_TIMEOUT)pump(20);goto cleanup;}
+    if(argc==5&&wcscmp(argv[4],L"--inspect")==0){puts("INFO inspect Mapping; close the client window to finish");fflush(stdout);ULONGLONG until=GetTickCount64()+180000;while(IsWindowVisible(client)&&GetTickCount64()<until&&WaitForSingleObject(process,0)==WAIT_TIMEOUT)pump(20);goto cleanup;}
     {const wchar_t *long_name=L"A long profile name with enough words to wrap the complete editing status over several lines in a narrow window without losing whether the saved mappings are active";
         HWND status_block=read_only_block(binding_page);RECT original,grown,shrunk,add;
         CHECK(GetWindowRect(client,&original));CHECK(named_action(3013,long_name));
@@ -356,7 +359,12 @@ int wmain(int argc,wchar_t **argv) {
     CHECK(SendMessageW(GetDlgItem(dialog,3107),BM_GETCHECK,0,0)==BST_CHECKED);
     input=first_edit(dialog);scope=FindWindowExW(dialog,NULL,L"COMBOBOX",NULL);action=FindWindowExW(dialog,scope,L"COMBOBOX",NULL);CHECK(input&&scope&&action);
     CHECK(compact_control(input)&&compact_control(GetDlgItem(dialog,3100)));
-    {INPUT keys[2]={0};keys[0].type=INPUT_KEYBOARD;keys[0].ki.wVk='J';keys[1]=keys[0];keys[1].ki.dwFlags=KEYEVENTF_KEYUP;CHECK(GetForegroundWindow()==dialog);CHECK(SendInput(2,keys,sizeof(INPUT))==2);CHECK(wait_letter(input));}
+    {INPUT keys[2]={0};keys[0].type=INPUT_KEYBOARD;keys[0].ki.wVk='J';keys[1]=keys[0];keys[1].ki.dwFlags=KEYEVENTF_KEYUP;
+        set_value(input,L"ab");SetFocus(input);SendMessageW(input,EM_SETSEL,1,1);
+        CHECK(GetForegroundWindow()==dialog);CHECK(SendInput(2,keys,sizeof(INPUT))==2);pump(200);
+        CHECK(has_text(input,L"ab")&&SendMessageW(input,EM_GETSEL,0,0)==0);
+        set_value(input,L"");keys[0].ki.wVk='B';keys[1].ki.wVk='B';CHECK(SendInput(2,keys,sizeof(INPUT))==2);CHECK(wait_letter(input));}
+    puts("PASS active J-to-Left mapping and ordinary text delivery inside the mapping editor");fflush(stdout);
     set_value(input,L"Z");SendMessageW(scope,CB_SETCURSEL,1,0);SendMessageW(action,CB_SETCURSEL,15,0);command(dialog,3104);CHECK(dismissed(dialog));dialog=NULL;
     CHECK(wait_text(binding_page,L"Unsaved changes")&&!file_contains(profile,"Z=date"));CHECK(SendMessageW(list,LVM_GETITEMCOUNT,0,0)==4);
     CHECK(named_action(3013,L"UpdatedFirst"));command(client,3002);CHECK(wait_file(profile,"Z=date")&&wait_text(binding_page,L"Active: First"));CHECK(activate_profile(L"UpdatedFirst"));
@@ -377,14 +385,20 @@ int wmain(int argc,wchar_t **argv) {
     file=wait_window(L"#32770");CHECK(file);CHECK(wait_text(file,L"already exists"));command(file,IDOK);CHECK(dismissed(file));file=NULL;
     dialog=wait_window(L"TypingProfileNameDialog");CHECK(dialog);command(dialog,3202);CHECK(dismissed(dialog));dialog=NULL;
     CHECK(wait_text(binding_page,L"Saved; active"));puts("PASS failed Save blocks dropdown switching and duplicate Rename preserves the profile");fflush(stdout);
-    dialog=add_dialog();CHECK(dialog);CHECK(chord_input(dialog));pump(100);CHECK(has_text(client,L"Enabled"));
-    command(dialog,3100);CHECK(wait_text(dialog,L"Recording. Press"));CHECK(chord_input(dialog));CHECK(wait_text(first_edit(dialog),L"LControlKey+LShiftKey+F11"));
-    CHECK(has_text(client,L"Enabled"));CHECK(has_text(first_edit(dialog),L"LControlKey+LShiftKey+F11"));command(dialog,3105);CHECK(dismissed(dialog));dialog=NULL;
-    CHECK(chord_input(client));CHECK(wait_text(client,L"Disabled"));CHECK(chord_input(client));CHECK(wait_text(client,L"Enabled"));
+    dialog=add_dialog();CHECK(dialog);CHECK(chord_input(dialog,VK_F11));CHECK(wait_text(client,L"Disabled"));
+    CHECK(chord_input(dialog,VK_F11));CHECK(wait_text(client,L"Enabled"));
+    command(dialog,3100);CHECK(wait_text(dialog,L"Recording. Press"));
+    {INPUT keys[2]={0};keys[0].type=INPUT_KEYBOARD;keys[0].ki.wVk='J';keys[1]=keys[0];keys[1].ki.dwFlags=KEYEVENTF_KEYUP;
+        CHECK(SendInput(2,keys,sizeof(INPUT))==2);CHECK(wait_text(first_edit(dialog),L"Left"));}
+    command(dialog,3105);CHECK(dismissed(dialog));dialog=NULL;
+    dialog=add_dialog();CHECK(dialog);
+    command(dialog,3100);CHECK(wait_text(dialog,L"Recording. Press"));CHECK(chord_input(dialog,VK_F10));CHECK(wait_text(first_edit(dialog),L"LControlKey+LShiftKey+F10"));
+    CHECK(has_text(client,L"Enabled"));CHECK(has_text(first_edit(dialog),L"LControlKey+LShiftKey+F10"));command(dialog,3105);CHECK(dismissed(dialog));dialog=NULL;
+    CHECK(chord_input(client,VK_F11));CHECK(wait_text(client,L"Disabled"));CHECK(chord_input(client,VK_F11));CHECK(wait_text(client,L"Enabled"));
     dialog=add_dialog();CHECK(dialog);command(dialog,3100);CHECK(wait_text(dialog,L"Recording. Press"));CHECK(missed_release_recovery(dialog,L"Enabled"));command(dialog,3105);CHECK(dismissed(dialog));dialog=NULL;
-    command(client,1002);CHECK(wait_text(client,L"Disabled"));dialog=add_dialog();CHECK(dialog);command(dialog,3100);CHECK(wait_text(dialog,L"Recording. Press"));CHECK(chord_input(dialog));CHECK(wait_text(first_edit(dialog),L"LControlKey+LShiftKey+F11"));CHECK(has_text(client,L"Disabled"));command(dialog,3105);CHECK(dismissed(dialog));dialog=NULL;
+    command(client,1002);CHECK(wait_text(client,L"Disabled"));dialog=add_dialog();CHECK(dialog);command(dialog,3100);CHECK(wait_text(dialog,L"Recording. Press"));CHECK(chord_input(dialog,VK_F10));CHECK(wait_text(first_edit(dialog),L"LControlKey+LShiftKey+F10"));CHECK(has_text(client,L"Disabled"));command(dialog,3105);CHECK(dismissed(dialog));dialog=NULL;
     dialog=add_dialog();CHECK(dialog);command(dialog,3100);CHECK(wait_text(dialog,L"Recording. Press"));CHECK(missed_release_recovery(dialog,L"Disabled"));command(dialog,3105);CHECK(dismissed(dialog));dialog=NULL;
-    puts("PASS renamed mapping recorder retains modifier sides, global toggle bypass, desktop recovery, and enabled/disabled target");fflush(stdout);
+    puts("PASS normal mapped recording, modal global toggle dispatch, modifier sides, desktop recovery, and enabled/disabled target");fflush(stdout);
     dialog=add_dialog();CHECK(dialog);input=first_edit(dialog);scope=FindWindowExW(dialog,NULL,L"COMBOBOX",NULL);action=FindWindowExW(dialog,scope,L"COMBOBOX",NULL);
     set_value(input,L"Q");SendMessageW(scope,CB_SETCURSEL,2,0);SendMessageW(action,CB_SETCURSEL,15,0);command(dialog,3104);CHECK(dismissed(dialog));dialog=NULL;
     CHECK(named_action(3004,L"Clone"));file=wait_window(L"#32770");CHECK(file);command(file,IDNO);CHECK(dismissed(file));file=NULL;

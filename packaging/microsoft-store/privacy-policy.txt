@@ -11,7 +11,7 @@ Keyboard processing
 
 TypingVE processes key identities, key press/release states and modifier states to provide configured key mappings, command-mode navigation and shortcut output. This processing can occur while you use other applications.
 
-The Event diagnostics page can display recent keyboard events while that page is in the foreground and its display option is enabled. These events are held in memory and are not written to diagnostic log files. The Clear control removes displayed and pending events. Exiting TypingVE discards its in-memory event history.
+The Event page can display recent keyboard events while that page is in the foreground and its display option is enabled. These events are held in memory and are not written to diagnostic log files. The Clear control removes displayed and pending events. Exiting TypingVE discards its in-memory event history.
 
 Mapping recorder dialogs process the keys you enter to define mappings. Profiles contain the mapping definitions you choose to save.
 

@@ -197,20 +197,18 @@ impl Hotkeys {
         api: &mut impl HotkeyApi,
         chord: Option<Chord>,
         native_required: bool,
-        suspended: bool,
     ) -> Result<(), Message> {
         // The lifecycle route survives an empty chord and failed native calls.
-        // Recording affects acquisition only; it does not own the route.
         self.native_required = native_required;
-        let native = native_required && !suspended;
         if !self.blocked
-            && self.active.and_then(|id| self.owned.get(&id).copied()) == chord.filter(|_| native)
+            && self.active.and_then(|id| self.owned.get(&id).copied())
+                == chord.filter(|_| native_required)
         {
             return Ok(());
         }
         self.invalidate();
         self.cleanup(api)?;
-        if let Some(chord) = chord.filter(|_| native) {
+        if let Some(chord) = chord.filter(|_| native_required) {
             match self.acquire(api, chord) {
                 Ok(id) => self.active = Some(id),
                 Err(error) => {
@@ -299,8 +297,6 @@ impl Hotkeys {
 struct State {
     host: Session,
     profiles: typing_host::profiles::Activation,
-    recorder: Option<typing_host::profiles::Recorder>,
-    recorded_downs: BTreeSet<Key>,
     hotkeys: Hotkeys,
     physical: BTreeSet<Key>,
     visible: BTreeSet<Key>,
@@ -313,6 +309,8 @@ struct State {
     caps_down: bool,
     caps_restore: Option<bool>,
     hook: HHOOK,
+    reset_after: Option<(u64, ui::keyboard_state::Snapshot)>,
+    reset_error: Option<Message>,
 }
 
 impl std::ops::Deref for State {
@@ -345,12 +343,78 @@ struct Shared {
     main_window: AtomicU64,
     hook_window: AtomicU64,
     diagnostic_events: std::sync::mpsc::SyncSender<DiagnosticEvent>,
-    editor_active: AtomicBool,
-    record_owner: AtomicU64,
-    settings_recording: AtomicBool,
 }
 
 impl Shared {
+    fn reset_keyboard(&self) -> Result<u64, Message> {
+        if !ui::desktop_ready() {
+            return Err(msg!(
+                "keyboard.desktop_unavailable",
+                "Reset unavailable: input desktop is unavailable."
+            ));
+        }
+        let mut state = self.state.lock().unwrap();
+        if state.profiles.pending.is_some()
+            || (state.target == Lifecycle::Enable && !state.profiles.valid)
+        {
+            return Err(msg!(
+                "keyboard.reset_blocked",
+                "Reset unavailable during profile activation or without a valid active profile."
+            ));
+        }
+        let id = state.host.request_keyboard_reset().ok_or_else(|| {
+            msg!(
+                "keyboard.reset_busy",
+                "Reset unavailable while keyboard handling is changing, paused or exiting."
+            )
+        })?;
+        state.reset_after = None;
+        state.reset_error = None;
+        let target = state.target;
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.ready.notify_one();
+        drop(state);
+        logging::info(
+            "lifecycle",
+            format_args!("keyboard reset requested id={id} target={target:?}"),
+        );
+        Ok(id)
+    }
+    fn finish_keyboard_reset(&self, id: Option<u64>, error: Option<&Message>) {
+        let Some(id) = id else { return };
+        {
+            let mut state = self.state.lock().unwrap();
+            if !state.host.keyboard_reset.is_some_and(|reset| {
+                reset.id == id && reset.outcome == typing_host::ResetOutcome::Pending
+            }) {
+                return;
+            }
+            state.host.finish_keyboard_reset(id, error.is_some());
+            if state
+                .host
+                .keyboard_reset
+                .is_some_and(|reset| reset.id == id)
+            {
+                state.reset_error = error.cloned();
+            }
+        }
+        let sample = ui::keyboard_state::capture(self);
+        logging::info(
+            "lifecycle",
+            format_args!(
+                "keyboard reset completed id={id} failed={}",
+                error.is_some()
+            ),
+        );
+        let mut state = self.state.lock().unwrap();
+        if state
+            .host
+            .keyboard_reset
+            .is_some_and(|reset| reset.id == id)
+        {
+            state.reset_after = Some((id, sample));
+        }
+    }
     fn lifecycle(&self, next: Lifecycle) {
         let mut state = self.state.lock().unwrap();
         if next == Lifecycle::Quit {
@@ -358,13 +422,6 @@ impl Shared {
                 "main.profile_activation_cancelled_by_quit",
                 "Profile activation cancelled by Quit"
             ));
-        }
-        if matches!(
-            next,
-            Lifecycle::Enable | Lifecycle::Disable | Lifecycle::Quit
-        ) {
-            state.recorder = None;
-            self.record_owner.store(0, Ordering::SeqCst);
         }
         if next == Lifecycle::Enable && !state.profiles.valid && state.profiles.pending.is_none() {
             drop(state);
@@ -397,8 +454,6 @@ impl Shared {
                 "main.profile_activation_cancelled_by_desktop_pause",
                 "Profile activation cancelled by desktop pause"
             ));
-            state.recorder = None;
-            self.record_owner.store(0, Ordering::SeqCst);
         }
         if changed {
             self.generation.fetch_add(1, Ordering::SeqCst);
@@ -474,6 +529,11 @@ unsafe extern "system" fn hook_window(window: HWND, message: u32, w: WPARAM, l: 
 }
 
 fn normalize_native(event: &KBDLLHOOKSTRUCT) -> Option<Key> {
+    // Native virtual keys are 1..=254. Reject shared sentinels and invalid
+    // values before narrowing so they cannot enter held-key tracking.
+    if !(1..=254).contains(&event.vkCode) {
+        return None;
+    }
     let key = match event.vkCode as u16 {
         VK_SHIFT => {
             if event.scanCode == 0x36 {
@@ -602,41 +662,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, w: WPARAM, l: LPARAM) -> LRES
     }
     let was_visible = state.visible.contains(&key);
     let mut consume = false;
-    let foreground = unsafe { GetForegroundWindow() };
-    let owner = shared.record_owner.load(Ordering::SeqCst) as HWND;
-    let record = owner != 0 && foreground == owner && state.recorder.is_some();
-    let mut foreground_process = 0;
-    unsafe {
-        GetWindowThreadProcessId(foreground, &mut foreground_process);
-    }
-    let editing = (shared.editor_active.load(Ordering::Relaxed) || owner != 0)
-        && foreground_process
-            == unsafe { windows_sys::Win32::System::Threading::GetCurrentProcessId() };
-    if owner != 0 && !record {
-        state.recorder = None;
-        shared.record_owner.store(0, Ordering::SeqCst);
-    }
-    let input = KeyEvent {
-        key,
-        direction: if down { Direction::Down } else { Direction::Up },
-    };
-    if record {
-        state.core.observe_unbound(input);
-        state.recorder.as_mut().unwrap().input(key, down);
-        if down {
-            state.recorded_downs.insert(key);
-            consume = true;
-        } else {
-            consume = state.recorded_downs.remove(&key);
-        }
-    } else if state.recorded_downs.contains(&key) {
-        state.core.observe_unbound(input);
-        if !down {
-            state.recorded_downs.remove(&key);
-        }
-        consume = true;
-    } else if down && !shared.settings_recording.load(Ordering::SeqCst) && held_hotkey(&state, key)
-    {
+    if down && held_hotkey(&state, key) {
         if !repeated && !state.hotkeys.blocked {
             unsafe {
                 PostMessageW(
@@ -648,8 +674,6 @@ unsafe extern "system" fn keyboard_hook(code: i32, w: WPARAM, l: LPARAM) -> LRES
             }
         }
         consume = true;
-    } else if editing {
-        state.core.observe_unbound(input);
     } else if state.admission {
         let (handled, admitted) = state.host.input(
             KeyEvent {
@@ -991,6 +1015,11 @@ fn worker(shared: Arc<Shared>, mut output: Output<WindowsBackend>) {
                 .0;
         }
         if let Some(lifecycle) = state.host.take_transition() {
+            let reset_id = state
+                .host
+                .keyboard_reset
+                .filter(|reset| reset.outcome == typing_host::ResetOutcome::Pending)
+                .map(|reset| reset.id);
             drop(state);
             let cleanup = finish_output(&mut output, !cancelled_execution);
             cancelled_execution = false;
@@ -1009,6 +1038,7 @@ fn worker(shared: Arc<Shared>, mut output: Output<WindowsBackend>) {
                 ));
                 state.host.finish_transition(true);
                 drop(state);
+                shared.finish_keyboard_reset(reset_id, Some(error));
                 shared.status(
                     &msg!(
                         "main.cleanup_failed",
@@ -1060,7 +1090,6 @@ fn worker(shared: Arc<Shared>, mut output: Output<WindowsBackend>) {
                     let baseline = sample_baseline(|code| {
                         (unsafe { GetAsyncKeyState(code as i32) }) as u16 & 0x8000 != 0
                     });
-                    state.recorded_downs.retain(|key| baseline.contains(key));
                     state.caps_on = unsafe { GetKeyState(VK_CAPITAL as i32) } & 1 != 0;
                     state.caps_down = baseline.contains(&Key::CAPS_LOCK);
                     state.physical = baseline.clone();
@@ -1086,18 +1115,35 @@ fn worker(shared: Arc<Shared>, mut output: Output<WindowsBackend>) {
                     && !state.paused
                     && state.target == Lifecycle::Disable
                 {
-                    // Reconcile recording suppression after output cleanup on
-                    // disabled resume too. An unavailable desktop cannot supply
-                    // a replacement observation of still-held keys.
-                    if ui::desktop_ready() {
-                        state.recorded_downs.retain(|key| {
-                            (unsafe { GetAsyncKeyState(key.code() as i32) }) as u16 & 0x8000 != 0
-                        });
-                    }
                     if let Some(config) = state.profiles.commit() {
                         logging::info("profile", format_args!("activated name={}", state.profiles.name()));
                         state.host.core = typing_core::Core::new(config);
                         state.host.core.pause();
+                    }
+                    if reset_id.is_some_and(|id| state.host.keyboard_reset.is_some_and(|reset|
+                        reset.id == id && reset.outcome == typing_host::ResetOutcome::Pending))
+                        && state.desired.is_none()
+                    {
+                        if !ui::desktop_ready() {
+                            return Err(msg!("keyboard.desktop_unavailable", "Reset unavailable: input desktop is unavailable."));
+                        }
+                        // These caches also drive modifier reconciliation. Rebase
+                        // them together after cleanup; clearing physical alone
+                        // would invent a release against the old effective set.
+                        let baseline = sample_baseline(|code| {
+                            (unsafe { GetAsyncKeyState(code as i32) }) as u16 & 0x8000 != 0
+                        });
+                        if !ui::desktop_ready() {
+                            return Err(msg!("keyboard.desktop_unavailable", "Reset unavailable: input desktop is unavailable."));
+                        }
+                        state.host.core.reset_disabled().map_err(|error| error.diagnostic())?;
+                        state.physical = baseline.clone();
+                        state.visible = baseline.clone();
+                        state.effective = baseline.iter().filter(|key| modifier(**key)).copied().collect();
+                        state.physical_version = state.physical_version.wrapping_add(1);
+                        state.left_shift_pending = false;
+                        state.caps_down = baseline.contains(&Key::CAPS_LOCK);
+                        state.caps_on = unsafe { GetKeyState(VK_CAPITAL as i32) } & 1 != 0;
                     }
                 }
                 Ok(())
@@ -1119,6 +1165,7 @@ fn worker(shared: Arc<Shared>, mut output: Output<WindowsBackend>) {
                 }
                 state.host.finish_transition(result.is_err());
             }
+            shared.finish_keyboard_reset(reset_id, result.as_ref().err());
             match result {
                 Ok(()) => {
                     let actual = shared.state.lock().unwrap().host.status().to_owned();
@@ -1239,10 +1286,9 @@ fn worker(shared: Arc<Shared>, mut output: Output<WindowsBackend>) {
 fn configure_hotkey(window: HWND, shared: &Shared, registered: bool) -> Result<(), Message> {
     let mut state = shared.state.lock().unwrap();
     let chord = state.core.config().global_hotkey;
-    let suspended = shared.settings_recording.load(Ordering::SeqCst);
     let result = state
         .hotkeys
-        .configure(&mut NativeHotkeys(window), chord, registered, suspended);
+        .configure(&mut NativeHotkeys(window), chord, registered);
     result.map_err(|error| state.hotkeys.failure(error))
 }
 fn tray_menu(next: Lifecycle) -> Result<HMENU, Message> {
@@ -1300,12 +1346,6 @@ unsafe extern "system" fn main_window(window: HWND, message: u32, w: WPARAM, l: 
             0
         }
         WM_HOTKEY | WM_HOOK_HOTKEY => {
-            if shared.record_owner.load(Ordering::SeqCst) != 0
-                || shared.settings_recording.load(Ordering::SeqCst)
-                || unsafe { IsWindowEnabled(window) } == 0
-            {
-                return 0;
-            }
             let state = shared.state.lock().unwrap();
             let valid = if message == WM_HOTKEY {
                 state.hotkeys.accepts_native(w, l)
@@ -1616,8 +1656,6 @@ fn run(runtime: &mut Option<store::Runtime>) -> Result<(), Message> {
         state: Mutex::new(State {
             host: Session::new(config),
             profiles,
-            recorder: None,
-            recorded_downs: BTreeSet::new(),
             hotkeys: Hotkeys::default(),
             physical: BTreeSet::new(),
             visible: BTreeSet::new(),
@@ -1630,6 +1668,8 @@ fn run(runtime: &mut Option<store::Runtime>) -> Result<(), Message> {
             caps_down: false,
             caps_restore: None,
             hook: 0,
+            reset_after: None,
+            reset_error: None,
         }),
         ready: Condvar::new(),
         generation: AtomicU64::new(0),
@@ -1638,9 +1678,6 @@ fn run(runtime: &mut Option<store::Runtime>) -> Result<(), Message> {
         main_window: AtomicU64::new(0),
         hook_window: AtomicU64::new(0),
         diagnostic_events: event_sender,
-        editor_active: AtomicBool::new(false),
-        record_owner: AtomicU64::new(0),
-        settings_recording: AtomicBool::new(false),
     });
     SHARED
         .set(shared.clone())
@@ -1811,7 +1848,7 @@ mod host_tests {
                     } else {
                         Some(chord("Control+K"))
                     };
-                    keys.configure(&mut api, old, native, false).unwrap();
+                    keys.configure(&mut api, old, native).unwrap();
                     let old_id = keys.active;
                     let epoch = keys.epoch;
                     let result = keys.replace(&mut api, old, new, || {
@@ -1844,7 +1881,7 @@ mod host_tests {
             let mut keys = Hotkeys::default();
             let mut api = FakeHotkeys::default();
             let old = Some(chord("Control+J"));
-            keys.configure(&mut api, old, true, false).unwrap();
+            keys.configure(&mut api, old, true).unwrap();
             let old_id = keys.active.unwrap();
             api.fail_remove.insert(1);
             assert!(
@@ -1866,7 +1903,7 @@ mod host_tests {
             assert!(!keys.accepts_native(old_id as usize, packed(chord("Control+J"))));
             assert!(!keys.accepts_hook(keys.epoch));
             api.fail_remove.clear();
-            keys.configure(&mut api, old, true, false).unwrap();
+            keys.configure(&mut api, old, true).unwrap();
             assert!(!keys.blocked);
             assert_ne!(keys.active, Some(old_id));
         }
@@ -1890,7 +1927,7 @@ mod host_tests {
         assert_eq!(keys.owned.len(), 1);
         assert!(!keys.accepts_hook(keys.epoch));
         api.fail_remove.clear();
-        keys.configure(&mut api, Some(chord("Control+J")), false, false)
+        keys.configure(&mut api, Some(chord("Control+J")), false)
             .unwrap();
         assert!(keys.accepts_hook(keys.epoch));
         assert!(keys.owned.is_empty());
@@ -1900,7 +1937,7 @@ mod host_tests {
         let mut keys = Hotkeys::default();
         let mut api = FakeHotkeys::default();
         let old = Some(chord("Control+J"));
-        keys.configure(&mut api, old, true, false).unwrap();
+        keys.configure(&mut api, old, true).unwrap();
         api.fail_remove.insert(2);
         let error = keys
             .replace(&mut api, old, Some(chord("Control+K")), || {
@@ -1912,7 +1949,7 @@ mod host_tests {
         assert!(keys.blocked);
         assert_eq!(keys.owned, api.registrations);
         api.fail_remove.clear();
-        keys.configure(&mut api, old, true, false).unwrap();
+        keys.configure(&mut api, old, true).unwrap();
         assert_eq!(keys.owned.len(), 1);
         assert!(!keys.blocked);
     }
@@ -1921,7 +1958,7 @@ mod host_tests {
         let mut keys = Hotkeys::default();
         let mut api = FakeHotkeys::default();
         let old = Some(chord("Control+J"));
-        keys.configure(&mut api, old, true, false).unwrap();
+        keys.configure(&mut api, old, true).unwrap();
         api.fail_register.insert(3);
         let error = keys
             .replace(&mut api, old, Some(chord("Control+K")), || {
@@ -1933,7 +1970,7 @@ mod host_tests {
         assert!(keys.blocked);
         assert!(keys.owned.is_empty());
         assert!(!keys.accepts_hook(keys.epoch));
-        keys.configure(&mut api, old, true, false).unwrap();
+        keys.configure(&mut api, old, true).unwrap();
         assert!(!keys.blocked);
     }
     #[test]
@@ -1941,7 +1978,7 @@ mod host_tests {
         let mut keys = Hotkeys::default();
         let mut api = FakeHotkeys::default();
         let old = Some(chord("Control+J"));
-        keys.configure(&mut api, old, true, false).unwrap();
+        keys.configure(&mut api, old, true).unwrap();
         let id = keys.active;
         api.fail_register.insert(2);
         assert!(
@@ -1959,19 +1996,19 @@ mod host_tests {
         let mut keys = Hotkeys::default();
         let mut api = FakeHotkeys::default();
         let old = Some(chord("Control+J"));
-        keys.configure(&mut api, old, true, false).unwrap();
+        keys.configure(&mut api, old, true).unwrap();
         let id = keys.active.unwrap();
         assert!(keys.accepts_native(id as usize, packed(chord("Control+J"))));
         assert!(!keys.accepts_native(id as usize, packed(chord("Control+K"))));
         assert!(!keys.accepts_native((id + 1) as usize, packed(chord("Control+J"))));
         assert!(!keys.accepts_hook(keys.epoch));
-        keys.configure(&mut api, old, false, false).unwrap();
+        keys.configure(&mut api, old, false).unwrap();
         let epoch = keys.epoch;
         assert!(keys.accepts_hook(epoch));
         assert!(!keys.accepts_native(id as usize, packed(chord("Control+J"))));
         keys.invalidate();
         assert!(!keys.accepts_hook(epoch));
-        keys.configure(&mut api, old, true, false).unwrap();
+        keys.configure(&mut api, old, true).unwrap();
         assert_ne!(keys.active, Some(id));
         keys.next_id = 0xc000;
         let active = keys.active;
@@ -1985,11 +2022,11 @@ mod host_tests {
     }
 
     #[test]
-    fn shortcut_failed_suspend_and_shutdown_keep_all_unremoved_ids() {
+    fn shortcut_failed_route_change_and_shutdown_keep_all_unremoved_ids() {
         let mut keys = Hotkeys::default();
         let mut api = FakeHotkeys::default();
         let old = Some(chord("Control+J"));
-        keys.configure(&mut api, old, true, false).unwrap();
+        keys.configure(&mut api, old, true).unwrap();
         api.fail_remove.extend([1, 2]);
         assert!(
             keys.replace(&mut api, old, Some(chord("Control+K")), || panic!(
@@ -2005,15 +2042,15 @@ mod host_tests {
         assert_eq!(keys.owned, api.registrations);
         assert!(keys.blocked);
         api.fail_remove.clear();
-        keys.configure(&mut api, old, true, false).unwrap();
+        keys.configure(&mut api, old, true).unwrap();
         api.fail_remove.insert(api.removes + 1);
-        assert!(keys.configure(&mut api, old, true, true).is_err());
-        assert!(keys.native_required);
+        assert!(keys.configure(&mut api, old, false).is_err());
+        assert!(!keys.native_required);
         assert!(keys.blocked);
         assert_eq!(keys.owned, api.registrations);
         api.fail_remove.clear();
-        keys.configure(&mut api, old, true, true).unwrap();
-        assert!(keys.native_required);
+        keys.configure(&mut api, old, false).unwrap();
+        assert!(!keys.native_required);
         assert!(keys.owned.is_empty());
     }
 
@@ -2025,7 +2062,7 @@ mod host_tests {
                     let mut keys = Hotkeys::default();
                     let mut api = FakeHotkeys::default();
                     let initial = clear_first.then(|| chord("Control+J"));
-                    keys.configure(&mut api, initial, native, false).unwrap();
+                    keys.configure(&mut api, initial, native).unwrap();
                     if clear_first {
                         keys.replace(&mut api, initial, None, || Ok(())).unwrap();
                     }
@@ -2049,75 +2086,23 @@ mod host_tests {
             }
         }
     }
-    #[test]
-    fn shortcut_recording_without_a_chord_preserves_route_for_later_save() {
-        for native in [false, true] {
-            let mut keys = Hotkeys::default();
-            let mut api = FakeHotkeys::default();
-            keys.configure(&mut api, None, native, false).unwrap();
-            keys.configure(&mut api, None, native, true).unwrap();
-            assert_eq!(keys.native_required, native);
-            assert!(keys.owned.is_empty());
-            keys.invalidate(); // Recording cancellation/completion retires queued hook requests.
-            keys.configure(&mut api, None, keys.native_required, false)
-                .unwrap();
-            let new = chord("Control+J");
-            keys.replace(&mut api, None, Some(new), || Ok(())).unwrap();
-            assert_eq!(
-                keys.active.and_then(|id| keys.owned.get(&id).copied()),
-                native.then_some(new)
-            );
-        }
-    }
-    #[test]
-    fn shortcut_recording_restores_latest_lifecycle_route() {
-        for initial in [false, true] {
-            for old in [None, Some(chord("Control+J"))] {
-                let mut keys = Hotkeys::default();
-                let mut api = FakeHotkeys::default();
-                keys.configure(&mut api, old, initial, false).unwrap();
-                keys.configure(&mut api, old, initial, true).unwrap();
-                assert!(keys.owned.is_empty());
-                keys.configure(&mut api, old, !initial, true).unwrap();
-                assert_eq!(keys.native_required, !initial);
-                assert!(keys.owned.is_empty());
-                keys.configure(&mut api, old, keys.native_required, false)
-                    .unwrap();
-                assert_eq!(
-                    keys.active.and_then(|id| keys.owned.get(&id).copied()),
-                    old.filter(|_| !initial)
-                );
-                let new = chord("Control+K");
-                keys.replace(&mut api, old, Some(new), || Ok(())).unwrap();
-                assert_eq!(
-                    keys.active.and_then(|id| keys.owned.get(&id).copied()),
-                    (!initial).then_some(new)
-                );
-                assert_eq!(keys.owned, api.registrations);
-            }
-        }
-    }
+
     #[test]
     fn shortcut_failed_native_calls_preserve_requested_route_for_recovery() {
         let mut keys = Hotkeys::default();
         let mut api = FakeHotkeys::default();
         let old = Some(chord("Control+J"));
         api.fail_register.insert(1);
-        assert!(keys.configure(&mut api, old, true, false).is_err());
+        assert!(keys.configure(&mut api, old, true).is_err());
         assert!(keys.native_required);
         assert!(keys.blocked);
-        keys.configure(&mut api, old, true, true).unwrap();
-        assert!(keys.native_required);
-        assert!(keys.owned.is_empty());
-        keys.configure(&mut api, old, keys.native_required, false)
-            .unwrap();
+        keys.configure(&mut api, old, keys.native_required).unwrap();
         assert!(keys.active.is_some());
         api.fail_remove.insert(api.removes + 1);
-        assert!(keys.configure(&mut api, old, false, false).is_err());
+        assert!(keys.configure(&mut api, old, false).is_err());
         assert!(!keys.native_required);
         assert!(keys.blocked);
-        keys.configure(&mut api, old, keys.native_required, false)
-            .unwrap();
+        keys.configure(&mut api, old, keys.native_required).unwrap();
         assert!(keys.owned.is_empty());
         assert!(keys.accepts_hook(keys.epoch));
     }
@@ -2125,7 +2110,7 @@ mod host_tests {
     fn shortcut_empty_route_recovers_failed_save_cleanup_before_next_set() {
         let mut keys = Hotkeys::default();
         let mut api = FakeHotkeys::default();
-        keys.configure(&mut api, None, true, false).unwrap();
+        keys.configure(&mut api, None, true).unwrap();
         api.fail_remove.insert(1);
         let new = chord("Control+J");
         assert!(
@@ -2137,7 +2122,7 @@ mod host_tests {
         assert!(keys.native_required);
         assert!(keys.blocked);
         assert_eq!(keys.owned.len(), 1);
-        keys.configure(&mut api, None, true, false).unwrap();
+        keys.configure(&mut api, None, true).unwrap();
         assert!(keys.native_required);
         assert!(!keys.blocked);
         assert!(keys.owned.is_empty());
@@ -2151,7 +2136,7 @@ mod host_tests {
             let mut keys = Hotkeys::default();
             let mut api = FakeHotkeys::default();
             let old = chord("Control+J");
-            keys.configure(&mut api, Some(old), true, false).unwrap();
+            keys.configure(&mut api, Some(old), true).unwrap();
             api.reject_chord = Some(old);
             assert!(
                 keys.replace(&mut api, Some(old), Some(chord("Control+K")), || Err(
@@ -2205,8 +2190,95 @@ mod host_tests {
         }
     }
     #[test]
+    fn invalid_native_codes_cannot_become_held_keys_or_block_mode_taps() {
+        for observing_editor in [false, true] {
+            let mut core = typing_core::Core::new(
+                Config::parse("[modekeys]\nCapsLock=mode\nLMenu=mode\n").unwrap(),
+            );
+            for code in [0, 255, 256, 257, 0x10000, 0x10041, u32::MAX] {
+                for flags in [0, LLKHF_UP, LLKHF_INJECTED, LLKHF_INJECTED | LLKHF_UP] {
+                    let event = KBDLLHOOKSTRUCT {
+                        vkCode: code,
+                        scanCode: 0x1e,
+                        flags,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    };
+                    let key = normalize_native(&event);
+                    if let Some(key) = key {
+                        let input = KeyEvent {
+                            key,
+                            direction: if flags & LLKHF_UP == 0 {
+                                Direction::Down
+                            } else {
+                                Direction::Up
+                            },
+                        };
+                        if observing_editor {
+                            core.observe_unbound(input);
+                        } else {
+                            core.input(input, Duration::ZERO);
+                        }
+                    }
+                    assert!(
+                        core.keyboard_state().held.is_empty(),
+                        "code={code}, flags={flags}"
+                    );
+                    assert_eq!(key, None, "code={code}, flags={flags}");
+                }
+            }
+            let input = |core: &mut typing_core::Core, key: Key, direction| {
+                let event = KBDLLHOOKSTRUCT {
+                    vkCode: u32::from(key.code()),
+                    scanCode: 0,
+                    flags: if direction == Direction::Up {
+                        LLKHF_UP
+                    } else {
+                        0
+                    },
+                    time: 0,
+                    dwExtraInfo: 0,
+                };
+                assert_eq!(normalize_native(&event), Some(key));
+                core.input(KeyEvent { key, direction }, Duration::ZERO)
+            };
+            for key in [Key::CAPS_LOCK, Key::LEFT_ALT] {
+                assert!(input(&mut core, key, Direction::Down).consume);
+                input(&mut core, key, Direction::Up);
+                assert!(core.command_mode());
+                assert!(core.keyboard_state().held.is_empty());
+                input(&mut core, key, Direction::Down);
+                input(&mut core, key, Direction::Up);
+                assert!(!core.command_mode());
+            }
+        }
+    }
+
+    #[test]
+    fn valid_native_codes_still_normalize() {
+        for code in 1..=254 {
+            for flags in [0, LLKHF_UP, LLKHF_INJECTED, LLKHF_INJECTED | LLKHF_UP] {
+                let event = KBDLLHOOKSTRUCT {
+                    vkCode: code,
+                    scanCode: 0,
+                    flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                };
+                let expected = match code as u16 {
+                    VK_SHIFT => VK_LSHIFT,
+                    VK_CONTROL => VK_LCONTROL,
+                    VK_MENU => VK_LMENU,
+                    code => code,
+                };
+                assert_eq!(normalize_native(&event).unwrap().code(), expected);
+            }
+        }
+    }
+
+    #[test]
     fn mouse_buttons_never_enter_the_keyboard_restart_baseline() {
-        let baseline = sample_baseline(|code| [1, 2, 4, 5, 6, 65, 162].contains(&code));
+        let baseline = sample_baseline(|code| [0, 1, 2, 4, 5, 6, 65, 162, 255].contains(&code));
         assert_eq!(
             baseline,
             [Key::from_code(65).unwrap(), Key::LEFT_CONTROL].into()

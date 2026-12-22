@@ -130,6 +130,17 @@ impl Execution {
     }
 }
 
+/// Owned, read-only keyboard observations. Hosts must not use this as a second
+/// input authority or infer that a remembered key is physically held.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KeyboardState {
+    pub held: BTreeSet<Key>,
+    pub mode_keys: BTreeSet<Key>,
+    pub enabled: bool,
+    pub command_mode: bool,
+    pub isolated_mode_key: bool,
+}
+
 pub struct Core {
     config: Config,
     enabled: bool,
@@ -177,6 +188,15 @@ impl Core {
     }
     pub fn command_mode(&self) -> bool {
         self.command_mode
+    }
+    pub fn keyboard_state(&self) -> KeyboardState {
+        KeyboardState {
+            held: self.held.clone(),
+            mode_keys: self.config.mode_keys.clone(),
+            enabled: self.enabled,
+            command_mode: self.command_mode,
+            isolated_mode_key: self.isolated_mode_key,
+        }
     }
     pub fn is_enabled(&self) -> bool {
         self.enabled
@@ -410,13 +430,27 @@ impl Core {
     /// The host calls this only after its old queue is discarded and its output
     /// cleanup succeeds. Rejected output releases remain owned by the host.
     pub fn restart(&mut self, baseline: impl IntoIterator<Item = Key>) -> Result<(), CoreError> {
+        self.reset_session(baseline, true)
+    }
+
+    /// Only after the host has completed active output and cleanup. This clears
+    /// transient interpretation without enabling capture or command admission.
+    pub fn reset_disabled(&mut self) -> Result<(), CoreError> {
+        self.reset_session([], false)
+    }
+
+    fn reset_session(
+        &mut self,
+        baseline: impl IntoIterator<Item = Key>,
+        enabled: bool,
+    ) -> Result<(), CoreError> {
         if self.active.is_some() {
             return Err(CoreError::Busy);
         }
         self.held = baseline.into_iter().collect();
         self.isolated_mode_key = false;
         self.change_mode(false, Duration::ZERO);
-        self.enabled = true;
+        self.enabled = enabled;
         Ok(())
     }
 

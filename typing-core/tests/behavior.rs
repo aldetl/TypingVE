@@ -19,6 +19,55 @@ fn local() -> LocalDateTime<'static> {
     }
 }
 
+#[test]
+fn keyboard_observation_is_owned_and_disabled_reset_does_not_enable() {
+    let mut core = Core::new(Config::parse("[modekeys]\nCapsLock=mode\nLMenu=mode\n").unwrap());
+    core.input(
+        KeyEvent {
+            key: Key::CAPS_LOCK,
+            direction: Direction::Down,
+        },
+        Duration::ZERO,
+    );
+    let mut observed = core.keyboard_state();
+    assert!(observed.isolated_mode_key);
+    assert!(observed.held.contains(&Key::CAPS_LOCK));
+    observed.held.clear();
+    assert!(core.keyboard_state().held.contains(&Key::CAPS_LOCK));
+    core.input(
+        KeyEvent {
+            key: Key::CAPS_LOCK,
+            direction: Direction::Up,
+        },
+        Duration::ZERO,
+    );
+    assert!(core.command_mode());
+    core.restart([Key::LEFT_CONTROL]).unwrap();
+    assert!(core.keyboard_state().held.contains(&Key::LEFT_CONTROL));
+    core.pause();
+    core.reset_disabled().unwrap();
+    let state = core.keyboard_state();
+    assert!(!state.enabled && !state.command_mode && !state.isolated_mode_key);
+    assert!(state.held.is_empty());
+    assert_eq!(state.mode_keys.len(), 2);
+}
+
+#[test]
+fn disabled_reset_requires_completion_of_the_active_output_lifetime() {
+    let mut host = Host::new("[modekeys]\nCapsLock=mode\nI=Up\n");
+    host.event("CapsLock", Direction::Down);
+    host.event("CapsLock", Direction::Up);
+    host.event("I", Direction::Down);
+    let request = host.queue.pop_front().unwrap();
+    let execution = host.core.resolve(request, local()).unwrap();
+    host.core.pause();
+    assert!(matches!(host.core.reset_disabled(), Err(CoreError::Busy)));
+    host.core.complete(execution, Outcome::Cancelled).unwrap();
+    host.core.reset_disabled().unwrap();
+    assert!(!host.core.is_enabled());
+    assert!(host.core.keyboard_state().held.is_empty());
+}
+
 struct Host {
     core: Core,
     queue: VecDeque<Request>,

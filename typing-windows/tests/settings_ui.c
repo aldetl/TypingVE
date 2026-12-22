@@ -16,6 +16,19 @@ static void pump(DWORD duration) {
         MsgWaitForMultipleObjects(0,NULL,FALSE,5,QS_ALLINPUT);
     }while(GetTickCount64()<end);
 }
+static int foreground(void) {
+    DWORD own=GetCurrentThreadId(),target=GetWindowThreadProcessId(client,NULL);
+    for(int tries=0;tries<40;tries++) {
+        DWORD current=GetWindowThreadProcessId(GetForegroundWindow(),NULL);
+        int attach_current=current&&current!=own&&current!=target;
+        int attached_current=attach_current&&AttachThreadInput(own,current,TRUE);
+        int attached_target=target!=own&&AttachThreadInput(own,target,TRUE);
+        SetForegroundWindow(client);SetActiveWindow(client);
+        if(attached_target)AttachThreadInput(own,target,FALSE);
+        if(attached_current)AttachThreadInput(own,current,FALSE);
+        pump(25);if(GetForegroundWindow()==client)return 1;
+    }return 0;
+}
 static BOOL CALLBACK find(HWND window,LPARAM unused) {
     DWORD owner=0;wchar_t name[128];(void)unused;GetWindowThreadProcessId(window,&owner);GetClassNameW(window,name,128);
     if(owner==pid&&wcscmp(name,L"TypingWindowsClient")==0)client=window;return TRUE;
@@ -72,7 +85,7 @@ int wmain(int argc,wchar_t **argv) {
     CHECK(CreateProcessW(argv[1],command,NULL,NULL,FALSE,0,NULL,NULL,&si,&pi));pid=pi.dwProcessId;
     for(int i=0;i<100&&!client;i++){EnumWindows(find,0);pump(50);}CHECK(client);
     PostMessageW(client,WM_COMMAND,1004,0);pump(300);SetForegroundWindow(client);pump(100);
-    HWND tabs=GetDlgItem(client,2000);CHECK(tabs);SendMessageW(tabs,WM_KEYDOWN,VK_RIGHT,0);SendMessageW(tabs,WM_KEYDOWN,VK_RIGHT,0);pump(100);
+    HWND tabs=GetDlgItem(client,2000);CHECK(tabs);for(int tab_index=0;tab_index<3;tab_index++)SendMessageW(tabs,WM_KEYDOWN,VK_RIGHT,0);pump(100);
     settings=page();CHECK(settings&&IsWindowVisible(settings));
     for(int id=2030;id<=2041;id++)CHECK(GetDlgItem(settings,id));
     {RECT language,start,shortcut;GetWindowRect(GetDlgItem(settings,2020),&language);GetWindowRect(GetDlgItem(settings,2019),&start);GetWindowRect(GetDlgItem(settings,2036),&shortcut);CHECK(language.bottom<=start.top&&start.bottom<=shortcut.top);}
@@ -92,14 +105,18 @@ int wmain(int argc,wchar_t **argv) {
     click(GetDlgItem(settings,2035));CHECK(SendMessageW(GetDlgItem(settings,2035),BM_GETCHECK,0,0)==BST_CHECKED);
     puts("PASS immediate timeout/indicator saves, invalid input, disable state, source preservation and conflict rollback");
     PostMessageW(client,WM_COMMAND,1002,0);pump(200);SetForegroundWindow(client);pump(50);
-    if(GetForegroundWindow()!=client){puts("SKIP recording and physical shortcut dispatch: fixture could not acquire foreground focus");goto clear_shortcut;}
+    if(!foreground()){puts("SKIP recording and physical shortcut dispatch: fixture could not acquire foreground focus");goto clear_shortcut;}
     record(GetDlgItem(settings,2030),'J');
     if(!text_is(GetDlgItem(settings,2037),L"Control+J")){wchar_t value[2048],error[2048];SendMessageW(GetDlgItem(settings,2037),WM_GETTEXT,2048,(LPARAM)value);SendMessageW(GetDlgItem(settings,2038),WM_GETTEXT,2048,(LPARAM)error);fwprintf(stderr,L"record value=%s error=%s foreground=%p client=%p\n",value,error,(void*)GetForegroundWindow(),(void*)client);}
     CHECK(text_is(GetDlgItem(settings,2037),L"Control+J"));CHECK(read_file(config,saved,sizeof(saved))&&strstr(saved,"hotkey=Control+J"));
     {INPUT input[4]={0};for(int i=0;i<4;i++)input[i].type=INPUT_KEYBOARD;
         input[0].ki.wVk=VK_CONTROL;input[1].ki.wVk='J';input[2].ki.wVk='J';input[2].ki.dwFlags=KEYEVENTF_KEYUP;input[3].ki.wVk=VK_CONTROL;input[3].ki.dwFlags=KEYEVENTF_KEYUP;
+        click(GetDlgItem(settings,2030));CHECK(text_is(GetDlgItem(settings,2030),L"Cancel"));
         CHECK(GetForegroundWindow()==client);CHECK(SendInput(4,input,sizeof(INPUT))==4);pump(300);wchar_t title[512];GetWindowTextW(client,title,ARRAYSIZE(title));CHECK(wcsstr(title,L"Enabled"));
+        CHECK(text_is(GetDlgItem(settings,2030),L"Record…"));
+        click(GetDlgItem(settings,2030));CHECK(text_is(GetDlgItem(settings,2030),L"Cancel"));
         CHECK(SendInput(4,input,sizeof(INPUT))==4);pump(300);GetWindowTextW(client,title,ARRAYSIZE(title));CHECK(wcsstr(title,L"Disabled"));
+        CHECK(text_is(GetDlgItem(settings,2030),L"Record…"));
     }
     registered=RegisterHotKey(NULL,77,MOD_CONTROL|MOD_NOREPEAT,'K');CHECK(registered);
     record(GetDlgItem(settings,2030),'K');CHECK(text_is(GetDlgItem(settings,2037),L"Control+J")&&!text_is(GetDlgItem(settings,2038),L""));
@@ -134,7 +151,7 @@ clear_shortcut:
     {wchar_t title[512];GetWindowTextW(client,title,ARRAYSIZE(title));CHECK(wcsstr(title,L"Disabled"));}
     puts("PASS Clear and stale-message rejection");
     SetForegroundWindow(client);pump(100);
-    if(GetForegroundWindow()==client) {
+    if(foreground()) {
         record(GetDlgItem(settings,2030),'J');
         CHECK(text_is(GetDlgItem(settings,2037),L"Control+J"));
         CHECK(read_file(config,saved,sizeof(saved))&&strstr(saved,"hotkey=Control+J"));

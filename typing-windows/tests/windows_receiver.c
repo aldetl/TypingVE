@@ -447,6 +447,80 @@ static int mode_taps_after_release(void) {
     return 1;
 }
 
+static int discontinuity_cases(void) {
+    const struct { UINT message; WPARAM reason; const char *name; } events[] = {
+        {WM_APP + 5, 0, "desktop switch"},
+        {WM_WTSSESSION_CHANGE, 8, "session unlock"},
+        {WM_WTSSESSION_CHANGE, 1, "console connect"},
+        {WM_WTSSESSION_CHANGE, 3, "remote connect"},
+    };
+    const UINT modifiers[] = {VK_LCONTROL, VK_RCONTROL, VK_LSHIFT, VK_RSHIFT,
+                              VK_LMENU, VK_RMENU};
+    unsigned stage, index;
+    DWORD session = 0;
+    CHECK(ProcessIdToSessionId(client_pid, &session));
+    for (stage = 0; stage < ARRAYSIZE(events); stage++) {
+        INPUT release = {0};
+        unsigned left, ordinary;
+        CHECK(reset_client());
+        CHECK(send_key('B', 0));
+        pump(20);
+        CHECK(GetAsyncKeyState('B') & 0x8000);
+        /* Model a release Windows observes but input interpretation misses.
+           The host's documented own-output bypass leaves its physical/core
+           observations held, while Windows and the test driver release B.
+           Use a nonmodifier: owned modifier output also updates effective
+           state and requires a real output operation to model faithfully. */
+        CHECK(GetForegroundWindow() == receiver);
+        release.type = INPUT_KEYBOARD;
+        release.ki.wVk = 'B';
+        release.ki.dwFlags = KEYEVENTF_KEYUP;
+        release.ki.dwExtraInfo = client_tag;
+        CHECK(SendInput(1, &release, sizeof(release)) == 1);
+        driver_held['B'] = 0;
+        pump(20);
+        CHECK(!(GetAsyncKeyState('B') & 0x8000));
+        left = count(delivered, delivered_count, VK_LEFT, 0, client_tag);
+        ordinary = count(delivered, delivered_count, 'J', 0, 0);
+        CHECK(tap(VK_CAPITAL)); CHECK(tap('J'));
+        CHECK(tap(VK_LMENU)); CHECK(tap('J'));
+        CHECK(count(delivered, delivered_count, VK_LEFT, 0, client_tag) == left);
+        CHECK(count(delivered, delivered_count, 'J', 0, 0) == ordinary + 2);
+        printf("INFO stale held key reproduced; recovering after %s without preceding pause\n", events[stage].name);
+        fflush(stdout);
+        SetWindowTextW(client, L"TypingVE - Discontinuity recovery requested");
+        PostMessageW(client, events[stage].message, events[stage].reason, session);
+        CHECK(wait_status(L"Enabled"));
+        CHECK(mode_taps_after_release());
+        printf("PASS %s without preceding pause replaces stale held key and restores both mode keys\n", events[stage].name);
+
+        for (index = 0; index < ARRAYSIZE(modifiers); index++) {
+            UINT key = modifiers[index];
+            CHECK(reset_client());
+            CHECK(send_key('B', 0)); CHECK(send_key(key, 0)); CHECK(send_key('B', 1));
+            pump(20);
+            CHECK(GetAsyncKeyState((int)key) & 0x8000);
+            SetWindowTextW(client, L"TypingVE - Held discontinuity recovery requested");
+            PostMessageW(client, events[stage].message, events[stage].reason, session);
+            CHECK(wait_status(L"Enabled"));
+            CHECK(GetAsyncKeyState((int)key) & 0x8000);
+            CHECK(tap(VK_CAPITAL)); CHECK(tap('J'));
+            CHECK(send_key(key, 1));
+            pump(20);
+            CHECK(!(GetAsyncKeyState((int)key) & 0x8000));
+            CHECK(mode_taps_after_release());
+        }
+        PostMessageW(client, WM_COMMAND, CLIENT_DISABLE, 0);
+        CHECK(wait_status(L"Disabled"));
+        SetWindowTextW(client, L"TypingVE - Disabled discontinuity recovery requested");
+        PostMessageW(client, events[stage].message, events[stage].reason, session);
+        CHECK(wait_status(L"Disabled"));
+        CHECK(ordinary_input());
+        printf("PASS %s preserves all six genuinely held Ctrl/Shift/Alt sides and the disabled target\n", events[stage].name);
+    }
+    return 1;
+}
+
 static int caps_lock_policy_cases(void) {
     const UINT other_keys[] = {VK_LCONTROL, VK_RCONTROL, VK_LSHIFT, VK_RSHIFT,
                               VK_LMENU, VK_RMENU, 'B', VK_SPACE};
@@ -707,11 +781,12 @@ static int run(const wchar_t *host, const wchar_t *dll, const wchar_t *config,
     if (!focus_receiver(L"after client startup")) goto cleanup;
     if (wcscmp(phase, L"caps-policy") == 0) ok = caps_lock_policy_cases();
     else if (wcscmp(phase, L"held-modifiers") == 0) ok = held_modifier_cases();
+    else if (wcscmp(phase, L"discontinuities") == 0) ok = discontinuity_cases();
     else if (wcscmp(phase, L"hotkey-transition") == 0) ok = hotkey_transition_case();
     else if (wcscmp(phase, L"quit") == 0) ok = cleanup_case(CLIENT_QUIT, 0);
     else if (wcscmp(phase, L"failure-disable") == 0) ok = cleanup_case(CLIENT_DISABLE, 1);
     else if (wcscmp(phase, L"failure-quit") == 0) ok = cleanup_case(CLIENT_QUIT, 1);
-    else ok = normal_cases() && recovery_cases() && held_modifier_cases() && caps_lock_policy_cases() && cleanup_case(CLIENT_DISABLE, 0);
+    else ok = normal_cases() && recovery_cases() && held_modifier_cases() && discontinuity_cases() && caps_lock_policy_cases() && cleanup_case(CLIENT_DISABLE, 0);
 cleanup:
     if (WaitForSingleObject(client_process, 0) == WAIT_TIMEOUT) {
         PostMessageW(client, WM_COMMAND, CLIENT_QUIT, 0);

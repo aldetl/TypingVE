@@ -89,7 +89,7 @@ int wmain(int argc,wchar_t **argv) {
     puts("PASS packaged startup intent stays hidden");
     CHECK(SUCCEEDED(launch(argv[1],L"",&launched)));CHECK(wait_visible(1));
     CHECK(WaitForSingleObject(process,0)==WAIT_TIMEOUT);
-    select_page(2);checkbox=GetDlgItem(page(L"Settings"),2019);
+    select_page(3);checkbox=GetDlgItem(page(L"Settings"),2019);
     if(!checkbox){DWORD pid=0;GetWindowThreadProcessId(client,&pid);fwprintf(stderr,L"Primary=%lu window=%p owner=%lu state=%lu\n",primary,client,pid,WaitForSingleObject(process,0));EnumChildWindows(client,dump_child,0);}
     CHECK(checkbox&&checked(checkbox,BST_UNCHECKED));
     PostMessageW(checkbox,BM_CLICK,0,0);CHECK(checked(checkbox,BST_CHECKED));
@@ -102,7 +102,7 @@ int wmain(int argc,wchar_t **argv) {
     CHECK(SendMessageW(GetDlgItem(client,2000),TCM_GETCURSEL,0,0)==2);
     GetWindowTextW(client,title,256);CHECK(wcsstr(title,L"Disabled"));
     puts("PASS repeated Show preserves page and enablement; startup does not raise it");
-    select_page(3);PostMessageW(GetDlgItem(page(L"Help"),2007),BM_CLICK,0,0);
+    select_page(4);PostMessageW(GetDlgItem(page(L"Help"),2007),BM_CLICK,0,0);
     {ULONGLONG until=GetTickCount64()+5000;do{EnumWindows(find_windows,0);if(modal)break;pump(10);}while(GetTickCount64()<until);}
     CHECK(modal&&!IsWindowEnabled(client));
     CHECK(SUCCEEDED(launch(argv[1],L"",&launched)));pump(200);

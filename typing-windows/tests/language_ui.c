@@ -132,19 +132,24 @@ int wmain(int argc,wchar_t **argv) {
     CHECK(SetEnvironmentVariableW(L"LOCALAPPDATA",user));
     CHECK(launch(application,argv[3]));CHECK(wait_text(client,L"Enabled"));CHECK(!IsWindowVisible(client));
     PostMessageW(client,WM_COMMAND,1004,0);pump(80);CHECK(IsWindowVisible(client));
-    settings=page(L"Settings");mappings=page(L"Mapping Profile");help=page(L"Help");CHECK(settings&&mappings&&help);
+    settings=page(L"Settings");mappings=page(L"Mapping");help=page(L"Help");CHECK(settings&&mappings&&help);
     list=FindWindowExW(mappings,NULL,L"SysListView32",NULL);CHECK(list);
     CHECK(state(list,1,LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED));
     CHECK(state(list,1,1u<<12,LVIS_STATEIMAGEMASK));
     CHECK(wait_text(FindWindowExW(mappings,NULL,L"EDIT",NULL),L"Unsaved changes"));
-    CHECK(tab(1));events=FindWindowExW(page(L"Event diagnostics"),NULL,L"SysListView32",NULL);CHECK(events);
+    CHECK(tab(1));events=FindWindowExW(page(L"Event"),NULL,L"SysListView32",NULL);CHECK(events);
     SetForegroundWindow(client);
     if(GetForegroundWindow()==client) {
         INPUT input[2]={0};input[0].type=INPUT_KEYBOARD;input[0].ki.wVk=VK_F9;input[1]=input[0];input[1].ki.dwFlags=KEYEVENTF_KEYUP;
         CHECK(SendInput(2,input,sizeof(INPUT))==2);
-        pump(120);event_count=SendMessageW(events,LVM_GETITEMCOUNT,0,0);CHECK(event_count>=2);
+        {ULONGLONG until=GetTickCount64()+5000;
+        do {pump(20);event_count=SendMessageW(events,LVM_GETITEMCOUNT,0,0);}while(event_count<2&&GetTickCount64()<until);}
+        CHECK(event_count>=2);
     } else puts("SKIP live event-history input: fixture was not foreground; no input sent");
-    CHECK(tab(2));CHECK(choose(settings,2,L"\u8bbe\u7f6e"));
+    CHECK(tab(3));CHECK(choose(settings,2,L"\u8bbe\u7f6e"));
+    {HWND keyboard=page(L"\u72b6\u6001");CHECK(keyboard&&tab(2));pump(300);
+        CHECK(wait_text(GetDlgItem(keyboard,2208),L"\u5f53\u524d\u6a21\u5f0f"));
+        CHECK(wait_text(GetDlgItem(keyboard,2213),L"\u6a21\u5f0f\u952e\u72b6\u6001"));CHECK(tab(3));}
     CHECK(wait_text(GetDlgItem(mappings,3002),L"\u4fdd\u5b58"));
     CHECK(wait_text(list,L"\u914d\u7f6e\u4e2d\u7684\u6309\u952e\u6620\u5c04"));
     CHECK(wait_text(FindWindowExW(mappings,NULL,L"EDIT",NULL),L"\u6709\u672a\u4fdd\u5b58\u7684\u66f4\u6539"));
@@ -168,11 +173,13 @@ int wmain(int argc,wchar_t **argv) {
             CHECK(wait_text(GetDlgItem(mappings,3002),L"\u4fdd\u5b58"));
         }
     }
-    CHECK(tab(3));PostMessageW(client,WM_COMMAND,2012,0);guide=guide_dialog();CHECK(guide);
+    CHECK(tab(4));PostMessageW(client,WM_COMMAND,2012,0);guide=guide_dialog();CHECK(guide);
     CHECK(wait_text(guide,L"TypingVE \u7528\u6237\u6307\u5357"));
     CHECK(wait_text(FindWindowExW(guide,NULL,L"RICHEDIT50W",NULL),L"\u5f00\u59cb\u4f7f\u7528"));
     PostMessageW(guide,WM_CLOSE,0,0);pump(50);guide=NULL;
-    CHECK(tab(2));CHECK(choose(settings,1,L"Settings"));CHECK(selection_is(preference,"en\n"));
+    CHECK(tab(3));CHECK(choose(settings,1,L"Settings"));CHECK(selection_is(preference,"en\n"));
+    {HWND keyboard=page(L"State");CHECK(keyboard&&tab(2));pump(300);
+        CHECK(wait_text(GetDlgItem(keyboard,2208),L"Current mode:"));CHECK(tab(3));}
     CHECK(wait_text(GetDlgItem(settings,2019),L"Start with &Windows"));
     swprintf_s(destination,ARRAYSIZE(destination),L"%s\\zh-CN.ini",languages);CHECK(write_text(destination,"[language]\nversion=999\n"));
     CHECK(choose(settings,2,L"Settings"));CHECK(wait_text(GetDlgItem(settings,2022),L"Invalid language profile"));

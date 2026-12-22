@@ -233,8 +233,6 @@ pub(super) fn show(owner: HWND) -> Result<(), Message> {
         );
     }
     layout(window, true);
-    let shared = SHARED.get().unwrap();
-    let previous = shared.editor_active.swap(true, Ordering::SeqCst);
     let focus = unsafe { GetFocus() };
     unsafe {
         EnableWindow(owner, 0);
@@ -269,7 +267,6 @@ pub(super) fn show(owner: HWND) -> Result<(), Message> {
             }
         }
     }
-    shared.editor_active.store(previous, Ordering::SeqCst);
     unsafe {
         SetWindowLongPtrW(window, GWLP_USERDATA, 0);
         DestroyWindow(window);
